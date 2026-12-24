@@ -223,6 +223,9 @@ pub(crate) fn member(room: &Room, me: &DeviceId) -> String {
     hex(&ctx.finish().as_ref()[..ROOM_LEN])
 }
 
+// No post-quantum key exchange: TLS is only the outer layer here, around Pairly's own
+// end-to-end encryption, and the provider that has it needs more build tools on every platform.
+#[allow(deprecated)]
 fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     if let Some(config) = CONFIG.get() {

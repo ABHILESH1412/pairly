@@ -112,9 +112,15 @@ git rev-parse -q --verify "refs/tags/$tag" >/dev/null && die "$tag already exist
 previous="$(git describe --tags --abbrev=0 2>/dev/null || true)"
 echo "Releasing $current -> $version (previous release: ${previous:-none})"
 
-# What changed since the last release, from your commit messages.
-changes="$(git log --no-merges --format='- %s' ${previous:+"$previous"..HEAD} |
-  grep -v '^- Release v' || true)"
+# What changed since the last release: docs/release-notes/X.Y.Z.md if you wrote one ("- " lines),
+# else your commit messages.
+notes_file="docs/release-notes/$version.md"
+if [ -f "$notes_file" ]; then
+  changes="$(grep '^- ' "$notes_file" || true)"
+else
+  changes="$(git log --no-merges --format='- %s' ${previous:+"$previous"..HEAD} |
+    grep -v '^- Release v' || true)"
+fi
 [ -n "$changes" ] || changes="- Maintenance release."
 
 # The release key's password, asked once (not echoed, not stored).

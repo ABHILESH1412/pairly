@@ -33,6 +33,9 @@ pub fn generate_cert() -> Result<(Vec<u8>, Vec<u8>), Error> {
     Ok((cert.cert.der().to_vec(), cert.signing_key.serialize_der()))
 }
 
+// No post-quantum key exchange: TLS is only the outer layer here, around Pairly's own
+// end-to-end encryption, and the provider that has it needs more build tools on every platform.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

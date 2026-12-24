@@ -145,7 +145,9 @@ Useful options:
 - `scripts/release.sh 0.3.0`: releases an exact version.
 
 **Tip:** the release notes are your commit messages, so write them for people reading the
-release page, e.g. "Choose which PC apps send notifications to the phone".
+release page, e.g. "Choose which PC apps send notifications to the phone". To write them
+yourself instead, commit `docs/release-notes/X.Y.Z.md` with one line starting with `- ` per
+change before releasing.
 
 ## Optional extras
 

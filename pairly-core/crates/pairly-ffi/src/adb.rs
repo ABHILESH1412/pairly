@@ -401,6 +401,8 @@ fn tls_client(
     tcp: TcpStream,
     key_pkcs8: &[u8],
 ) -> Result<StreamOwned<ClientConnection, TcpStream>> {
+    // Only ever to this phone's own adbd: no post-quantum key exchange needed.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -578,6 +580,8 @@ mod tests {
                 .map_err(err)?
                 .self_signed(&key)
                 .map_err(err)?;
+            // Only ever to this phone's own adbd: no post-quantum key exchange needed.
+            #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let config = ServerConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])

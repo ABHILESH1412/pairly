@@ -112,6 +112,9 @@ fn dual_stack(port: u16) -> io::Result<UdpSocket> {
     Ok(socket.into())
 }
 
+// No post-quantum key exchange: TLS is only the outer layer here, around Pairly's own
+// end-to-end encryption, and the provider that has it needs more build tools on every platform.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

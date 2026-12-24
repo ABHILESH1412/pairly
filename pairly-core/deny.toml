@@ -7,7 +7,11 @@ all-features = true
 # Vulnerabilities always fail; unmaintained crates are reported for our direct dependencies.
 unmaintained = "workspace"
 yanked = "deny"
-ignore = []
+ignore = [
+    # Only AVX-512 builds made with a nightly compiler are affected; Pairly builds with stable
+    # Rust, and its key exchange (x25519) isn't affected at all.
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 # Permissive licences, plus MPL-2.0 (UniFFI; file-level copyleft, fine to link).
@@ -16,6 +20,8 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-1-Clause",
+    # The list of trusted certificate authorities (data, not code): webpki-roots.
+    "CDLA-Permissive-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
