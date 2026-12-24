@@ -19,6 +19,9 @@ const ALPN: &[u8] = b"pairly/1";
 const SERVER_NAME: &str = "pairly";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Sent but not acknowledged (or not even sent yet): enough for 400 Mbit/s over a 10 ms round
+/// trip.
+const SEND_WINDOW: u64 = 512 * 1024;
 /// How long a dropped stream waits for its last bytes to be acknowledged before closing.
 const LINGER: Duration = Duration::from_secs(2);
 
@@ -122,6 +125,9 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     ));
     t.max_concurrent_bidi_streams(1u32.into());
     t.max_concurrent_uni_streams(0u32.into());
+    // The default (10 MB) lets a live screen fall many seconds behind on weak Wi-Fi before
+    // its sender notices.
+    t.send_window(SEND_WINDOW);
     Arc::new(t)
 }
 

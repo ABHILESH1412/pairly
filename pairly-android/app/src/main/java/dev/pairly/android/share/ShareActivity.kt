@@ -1,5 +1,6 @@
 package dev.pairly.android.share
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -79,6 +80,10 @@ class ShareActivity : ComponentActivity() {
             Intent.ACTION_SEND_MULTIPLE ->
                 IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
             else -> return null
+        }.filter {
+            // Not file:// paths: opened as Pairly, another app could point one at Pairly's own
+            // private files.
+            it.scheme == ContentResolver.SCHEME_CONTENT
         }
         if (streams.isNotEmpty()) return Payload.Files(streams)
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()

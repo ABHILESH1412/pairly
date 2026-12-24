@@ -330,8 +330,8 @@ object Pairly {
         runCatching { node?.screenInput(device, input) }
     }
 
-    fun screenStarted(device: String, width: Int, height: Int) {
-        runCatching { node?.screenStarted(device, width.toUInt(), height.toUInt()) }
+    fun screenStarted(device: String, width: Int, height: Int, live: Boolean) {
+        runCatching { node?.screenStarted(device, width.toUInt(), height.toUInt(), live) }
             .onFailure { Log.w(TAG, "screen start not sent", it) }
     }
 

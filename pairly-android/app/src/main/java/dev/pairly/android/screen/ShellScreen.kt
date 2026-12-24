@@ -7,8 +7,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
+import android.util.Base64
 import android.util.Log
 import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -19,10 +22,15 @@ import dev.pairly.android.device.PairlyAccessibility
 import dev.pairly.android.helper.HelperProtocol
 import dev.pairly.core.ffi.ScreenInputData
 import dev.pairly.core.ffi.ScreenKeyData
+import dev.pairly.core.ffi.TouchActionData
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.security.KeyFactory
+import java.security.SecureRandom
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
 
 /**
  * Sharing the screen through the screen helper ([dev.pairly.android.helper.Helper]) when it
@@ -44,10 +52,14 @@ object ShellScreen {
     /**
      * Share with `deviceId` through the helper; false when it isn't running and can't be
      * started (through wireless debugging, if Pairly is paired with it). Blocks a few seconds
-     * when it starts the helper.
+     * when it starts the helper; `wanted` tells whether the PC still waits by then.
      */
-    fun start(context: Context, deviceId: String, deviceName: String): Boolean {
-        val wire = connect() ?: startAndConnect(context) ?: return false
+    fun start(context: Context, deviceId: String, deviceName: String, wanted: () -> Boolean): Boolean {
+        val wire = connect(context) ?: startAndConnect(context) ?: return false
+        if (!wanted()) {
+            wire.close()
+            return true
+        }
         val internet = Pairly.screenOverInternet(deviceId)
         val (side, bits, fps) = if (internet) {
             Triple(ScreenShareService.INTERNET_SIDE, ScreenShareService.INTERNET_BIT_RATE, ScreenShareService.INTERNET_FRAME_RATE)
@@ -72,7 +84,7 @@ object ShellScreen {
             when (kind) {
                 HelperProtocol.STARTED -> {
                     val b = ByteBuffer.wrap(body)
-                    Pairly.screenStarted(deviceId, b.int, b.int)
+                    Pairly.screenStarted(deviceId, b.int, b.int, live = true)
                 }
                 HelperProtocol.FRAME -> if (body.isNotEmpty()) {
                     val flags = body[0].toInt()
@@ -124,18 +136,90 @@ object ShellScreen {
                     listOf(0.5f to 0.5f, (0.5f + input.dx).coerceIn(0f, 1f) to (0.5f + input.dy).coerceIn(0f, 1f)),
                     SCROLL_MS,
                 )
-                is ScreenInputData.Key -> wire.send(HelperProtocol.KEY, ByteBuffer.allocate(4).putInt(keyCode(input.key)).array())
+                is ScreenInputData.Key -> key(wire, keyCode(input.key), 0)
+                is ScreenInputData.Touch -> wire.send(
+                    HelperProtocol.TOUCH,
+                    ByteBuffer.allocate(9).put(motionAction(input.action).toByte()).putFloat(input.x).putFloat(input.y).array(),
+                )
+                is ScreenInputData.ScrollAt -> wire.send(
+                    HelperProtocol.SCROLL,
+                    ByteBuffer.allocate(16).putFloat(input.x).putFloat(input.y).putFloat(input.dx).putFloat(input.dy).array(),
+                )
+                is ScreenInputData.Combo -> combo(wire, input)
                 is ScreenInputData.Text -> {
-                    // Key presses type only what a keyboard has: anything else (other scripts,
-                    // emoji) goes through the accessibility service if it's on.
-                    if (!input.text.all { it == '\n' || it.code in 32..126 }) {
-                        return PairlyAccessibility.instance?.let { it.screenInput(input); true } ?: true
+                    // Key presses type only what a keyboard has. Anything else (other scripts,
+                    // emoji) and pasted text (whose line breaks mustn't press Enter) goes into
+                    // the focused field through the accessibility service, else the clipboard.
+                    val text = input.text
+                    val paste = { runCatching { wire.send(HelperProtocol.PASTE, text.toByteArray(Charsets.UTF_8)) }; Unit }
+                    val service = PairlyAccessibility.instance
+                    when {
+                        text.length <= MAX_TYPED && text.all { it.code in 32..126 } ->
+                            wire.send(HelperProtocol.TEXT, text.toByteArray(Charsets.UTF_8))
+                        service != null -> service.insertText(text, otherwise = paste)
+                        else -> paste()
                     }
-                    wire.send(HelperProtocol.TEXT, input.text.toByteArray(Charsets.UTF_8))
                 }
             }
         }.onFailure { Log.w(PhoneScreen.TAG, "helper input failed", it) }
         return true
+    }
+
+    private fun key(wire: HelperProtocol.Wire, code: Int, meta: Int) =
+        wire.send(HelperProtocol.KEY, ByteBuffer.allocate(8).putInt(code).putInt(meta).array())
+
+    /** A shortcut: Ctrl+C, Alt+Tab, Shift+Tab, F5… */
+    private fun combo(wire: HelperProtocol.Wire, input: ScreenInputData.Combo) {
+        val code = input.key?.let(::specialKeyCode) ?: input.text?.singleOrNull()?.let(::characterKeyCode) ?: return
+        var meta = 0
+        if (input.ctrl) meta = meta or KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        if (input.alt) meta = meta or KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+        if (input.shift) meta = meta or KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+        if (input.meta) meta = meta or KeyEvent.META_META_ON or KeyEvent.META_META_LEFT_ON
+        key(wire, code, meta)
+    }
+
+    private fun specialKeyCode(name: String): Int? = when (name) {
+        "enter" -> KeyEvent.KEYCODE_ENTER
+        "backspace" -> KeyEvent.KEYCODE_DEL
+        "delete" -> KeyEvent.KEYCODE_FORWARD_DEL
+        "tab" -> KeyEvent.KEYCODE_TAB
+        "escape" -> KeyEvent.KEYCODE_ESCAPE
+        "left" -> KeyEvent.KEYCODE_DPAD_LEFT
+        "right" -> KeyEvent.KEYCODE_DPAD_RIGHT
+        "up" -> KeyEvent.KEYCODE_DPAD_UP
+        "down" -> KeyEvent.KEYCODE_DPAD_DOWN
+        "home" -> KeyEvent.KEYCODE_MOVE_HOME
+        "end" -> KeyEvent.KEYCODE_MOVE_END
+        "page_up" -> KeyEvent.KEYCODE_PAGE_UP
+        "page_down" -> KeyEvent.KEYCODE_PAGE_DOWN
+        "space" -> KeyEvent.KEYCODE_SPACE
+        "volume_up" -> KeyEvent.KEYCODE_VOLUME_UP
+        "volume_down" -> KeyEvent.KEYCODE_VOLUME_DOWN
+        "mute" -> KeyEvent.KEYCODE_VOLUME_MUTE
+        else -> name.removePrefix("f").toIntOrNull()?.takeIf { it in 1..12 }?.let { KeyEvent.KEYCODE_F1 + it - 1 }
+    }
+
+    /** The key a shortcut's character is on. */
+    private fun characterKeyCode(c: Char): Int? = when (c) {
+        in 'a'..'z' -> KeyEvent.KEYCODE_A + (c - 'a')
+        in 'A'..'Z' -> KeyEvent.KEYCODE_A + (c - 'A')
+        in '0'..'9' -> KeyEvent.KEYCODE_0 + (c - '0')
+        '-' -> KeyEvent.KEYCODE_MINUS
+        '=' -> KeyEvent.KEYCODE_EQUALS
+        '+' -> KeyEvent.KEYCODE_PLUS
+        ',' -> KeyEvent.KEYCODE_COMMA
+        '.' -> KeyEvent.KEYCODE_PERIOD
+        '/' -> KeyEvent.KEYCODE_SLASH
+        ' ' -> KeyEvent.KEYCODE_SPACE
+        else -> null
+    }
+
+    private fun motionAction(action: TouchActionData): Int = when (action) {
+        TouchActionData.DOWN -> MotionEvent.ACTION_DOWN
+        TouchActionData.MOVE -> MotionEvent.ACTION_MOVE
+        TouchActionData.UP -> MotionEvent.ACTION_UP
+        TouchActionData.CANCEL -> MotionEvent.ACTION_CANCEL
     }
 
     private fun swipe(wire: HelperProtocol.Wire, points: List<Pair<Float, Float>>, durationMs: Int) {
@@ -161,14 +245,14 @@ object ShellScreen {
     private fun startAndConnect(context: Context): HelperProtocol.Wire? {
         if (!WirelessDebugging.startHelper(context)) return null
         repeat(40) {
-            connect()?.let { return it }
+            connect(context)?.let { return it }
             Thread.sleep(200)
         }
         return null
     }
 
-    /** The helper, if it runs and speaks our version. */
-    private fun connect(): HelperProtocol.Wire? = runCatching {
+    /** The helper, if it runs, speaks our version and is really the shell user's. */
+    private fun connect(context: Context): HelperProtocol.Wire? = runCatching {
         val socket = Socket()
         socket.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), HelperProtocol.PORT), 300)
         socket.soTimeout = 2_000
@@ -181,9 +265,31 @@ object ShellScreen {
             wire.close()
             return@runCatching null
         }
+        if (!proven(context, wire)) {
+            Log.w(PhoneScreen.TAG, "what listens on the screen helper's port isn't the helper: not using it")
+            wire.close()
+            return@runCatching null
+        }
         socket.soTimeout = 0
         wire
     }.getOrNull()
+
+    /**
+     * Whether the other end holds the key only the shell user could have published (see
+     * [HelperProtocol.KEY_SETTING]): another app listening there would get what the PC types.
+     */
+    private fun proven(context: Context, wire: HelperProtocol.Wire): Boolean = runCatching {
+        val public = Settings.Global.getString(context.contentResolver, HelperProtocol.KEY_SETTING) ?: return false
+        val random = ByteArray(32).also(SecureRandom()::nextBytes)
+        wire.send(HelperProtocol.PROVE, random)
+        val (kind, signature) = wire.read() ?: return false
+        kind == HelperProtocol.PROOF && Signature.getInstance(HelperProtocol.SIGNATURE).run {
+            initVerify(KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(Base64.decode(public, Base64.DEFAULT))))
+            update(HelperProtocol.PROOF_CONTEXT)
+            update(random)
+            verify(signature)
+        }
+    }.getOrDefault(false)
 
     private fun showOngoing(context: Context, name: String) {
         val stop = PendingIntent.getBroadcast(
@@ -211,4 +317,6 @@ object ShellScreen {
 
     private const val ONGOING_ID = 46
     private const val SCROLL_MS = 250
+    /** Longer text is pasted rather than typed. */
+    private const val MAX_TYPED = 64
 }

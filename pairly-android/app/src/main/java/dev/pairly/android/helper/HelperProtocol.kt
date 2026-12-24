@@ -11,8 +11,17 @@ import java.net.Socket
  */
 object HelperProtocol {
     /** Bumped when the messages change: the app ignores a helper that speaks another one. */
-    const val VERSION = 2
+    const val VERSION = 3
     const val PORT = 47188
+    /**
+     * Settings.Global: the running helper's public key. Any app could listen on [PORT] and be
+     * sent what the PC types; only the shell user (and the system) can write this setting, so a
+     * signature made with its key ([PROOF]) comes from the real helper.
+     */
+    const val KEY_SETTING = "pairly_screen_helper"
+    const val SIGNATURE = "SHA256withECDSA"
+    /** What the helper signs: this, then the app's random bytes. */
+    val PROOF_CONTEXT = "pairly screen helper v1".toByteArray()
     private const val MAX_MESSAGE = 4 * 1024 * 1024
 
     // Helper → app.
@@ -26,6 +35,8 @@ object HelperProtocol {
     const val STOPPED = 4
     /** `[rate u32][channels u8][16-bit little-endian samples]`: the phone's sound. */
     const val AUDIO = 5
+    /** `[signature]`, answering [PROVE]. */
+    const val PROOF = 6
 
     // App → helper.
     /** `[longest side u32][bits per second u32][frames per second u32]`. */
@@ -35,15 +46,23 @@ object HelperProtocol {
     const val KEY_FRAME = 12
     /** Exit (a newer Pairly found this helper outdated). */
     const val QUIT = 13
+    /** `[random bytes]`: prove you're the real helper (see [KEY_SETTING]). */
+    const val PROVE = 14
     /** `[x f32][y f32]`, fractions of the screen. */
     const val TAP = 20
     const val LONG_PRESS = 21
     /** `[duration ms u32][count u16][x f32][y f32]…`. */
     const val SWIPE = 22
-    /** `[Android key code u32]`. */
+    /** `[Android key code u32][Android meta state u32]`. */
     const val KEY = 23
-    /** `[UTF-8]`. */
+    /** `[UTF-8]`: typed as key presses (only what a keyboard has). */
     const val TEXT = 24
+    /** `[MotionEvent action u8][x f32][y f32]`: one finger, as it moves. */
+    const val TOUCH = 25
+    /** `[x f32][y f32][right f32][down f32]`: mouse wheel steps with the pointer at x, y. */
+    const val SCROLL = 26
+    /** `[UTF-8]`: put on the clipboard and pasted (any script, any length). */
+    const val PASTE = 27
 
     /** One end of the connection: sends from any thread, reads from one. */
     class Wire(private val socket: Socket) {

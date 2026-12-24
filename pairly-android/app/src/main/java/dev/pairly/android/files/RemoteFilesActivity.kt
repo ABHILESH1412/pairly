@@ -53,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -110,6 +111,7 @@ private fun child(path: String, name: String) = if (path.isEmpty()) name else "$
 @Composable
 private fun RemoteFiles(device: String, name: String, onClose: () -> Unit) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var path by rememberSaveable { mutableStateOf("") }
@@ -137,8 +139,8 @@ private fun RemoteFiles(device: String, name: String, onClose: () -> Unit) {
             downloads.remove(item)
             saved.onSuccess { uri ->
                 val result = snackbar.showSnackbar(
-                    context.getString(R.string.files_saved, entry.name),
-                    actionLabel = context.getString(R.string.files_open),
+                    resources.getString(R.string.files_saved, entry.name),
+                    actionLabel = resources.getString(R.string.files_open),
                 )
                 if (result == SnackbarResult.ActionPerformed) {
                     val type = MimeTypeMap.getSingleton()
@@ -149,11 +151,11 @@ private fun RemoteFiles(device: String, name: String, onClose: () -> Unit) {
                     try {
                         context.startActivity(view)
                     } catch (_: ActivityNotFoundException) {
-                        snackbar.showSnackbar(context.getString(R.string.files_no_app))
+                        snackbar.showSnackbar(resources.getString(R.string.files_no_app))
                     }
                 }
             }.onFailure {
-                snackbar.showSnackbar(context.getString(R.string.files_download_failed, entry.name, Pairly.errorText(it)))
+                snackbar.showSnackbar(resources.getString(R.string.files_download_failed, entry.name, Pairly.errorText(it)))
             }
         }
     }

@@ -106,7 +106,7 @@ pub fn open(parent: &impl IsA<gtk::Widget>, daemon: DaemonProxy<'static>) {
             let (n, l) = (name.text().trim().to_owned(), line.text().trim().to_owned());
             if n.is_empty() || l.is_empty() {
                 ui.toasts
-                    .add_toast(adw::Toast::new("Enter a name and a command"));
+                    .add_toast(crate::toast("Enter a name and a command"));
                 return;
             }
             let daemon = ui.daemon.clone();
@@ -120,7 +120,7 @@ pub fn open(parent: &impl IsA<gtk::Widget>, daemon: DaemonProxy<'static>) {
                         line.set_text("");
                         ui2.reload();
                     }
-                    Err(e) => ui2.toasts.add_toast(adw::Toast::new(&e)),
+                    Err(e) => ui2.toasts.add_toast(crate::toast(&e)),
                 },
             );
         }
@@ -145,10 +145,10 @@ pub fn open(parent: &impl IsA<gtk::Widget>, daemon: DaemonProxy<'static>) {
                 move |r| match r {
                     Ok(_) => {
                         ui2.toasts
-                            .add_toast(adw::Toast::new(&format!("Added {title}")));
+                            .add_toast(crate::toast(&format!("Added {title}")));
                         ui2.reload();
                     }
-                    Err(e) => ui2.toasts.add_toast(adw::Toast::new(&e)),
+                    Err(e) => ui2.toasts.add_toast(crate::toast(&e)),
                 },
             );
         });
@@ -167,7 +167,7 @@ impl Ui {
             async move { daemon.list_commands().await },
             move |r| match r {
                 Ok(list) => ui.show(&list),
-                Err(e) => ui.toasts.add_toast(adw::Toast::new(&e)),
+                Err(e) => ui.toasts.add_toast(crate::toast(&e)),
             },
         );
     }
@@ -197,7 +197,7 @@ impl Ui {
                     async move { daemon.remove_command(&id).await },
                     move |r| match r {
                         Ok(()) => ui2.reload(),
-                        Err(e) => ui2.toasts.add_toast(adw::Toast::new(&e)),
+                        Err(e) => ui2.toasts.add_toast(crate::toast(&e)),
                     },
                 );
             });

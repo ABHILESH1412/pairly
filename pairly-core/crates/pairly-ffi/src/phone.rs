@@ -547,15 +547,71 @@ pub enum ScreenInputData {
         dx: f32,
         dy: f32,
     },
+    /// One finger, as it moves.
+    Touch {
+        action: TouchActionData,
+        x: f32,
+        y: f32,
+    },
+    /// Mouse wheel steps (positive: down, right) with the pointer here.
+    ScrollAt {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    /// A key (`SpecialKey`'s name, `f5`…) or text with modifiers held.
+    Combo {
+        key: Option<String>,
+        text: Option<String>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    },
 }
 
-/// A phone's screen takes touch-style input; a PC's mouse and key combinations (meant for
-/// another PC's screen) have no counterpart there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TouchActionData {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+/// A special key by its name on the wire (`page_up`, `f5`).
+fn key_name(key: pairly_plugins::input::SpecialKey) -> String {
+    use pairly_plugins::input::SpecialKey as K;
+    match key {
+        K::Enter => "enter",
+        K::Backspace => "backspace",
+        K::Delete => "delete",
+        K::Tab => "tab",
+        K::Escape => "escape",
+        K::Left => "left",
+        K::Right => "right",
+        K::Up => "up",
+        K::Down => "down",
+        K::Home => "home",
+        K::End => "end",
+        K::PageUp => "page_up",
+        K::PageDown => "page_down",
+        K::Space => "space",
+        K::VolumeUp => "volume_up",
+        K::VolumeDown => "volume_down",
+        K::Mute => "mute",
+        K::F(n) => return format!("f{n}"),
+    }
+    .to_owned()
+}
+
+/// A phone's screen takes touches and keys; a PC's mouse buttons and touchpad gestures (meant
+/// for another PC's screen) have no counterpart there.
 impl TryFrom<pairly_plugins::screen::ScreenInput> for ScreenInputData {
     type Error = ();
 
     fn try_from(input: pairly_plugins::screen::ScreenInput) -> Result<Self, ()> {
-        use pairly_plugins::screen::{ScreenInput, ScreenKey};
+        use pairly_plugins::screen::{ScreenInput, ScreenKey, TouchAction};
         Ok(match input {
             ScreenInput::Tap { x, y } => Self::Tap { x, y },
             ScreenInput::LongPress { x, y } => Self::LongPress { x, y },
@@ -585,10 +641,32 @@ impl TryFrom<pairly_plugins::screen::ScreenInput> for ScreenInputData {
             },
             ScreenInput::Text { text } => Self::Text { text },
             ScreenInput::Scroll { dx, dy } => Self::Scroll { dx, dy },
+            ScreenInput::Touch { action, x, y } => Self::Touch {
+                action: match action {
+                    TouchAction::Down => TouchActionData::Down,
+                    TouchAction::Move => TouchActionData::Move,
+                    TouchAction::Up => TouchActionData::Up,
+                    TouchAction::Cancel => TouchActionData::Cancel,
+                },
+                x,
+                y,
+            },
+            ScreenInput::ScrollAt { x, y, dx, dy } => Self::ScrollAt { x, y, dx, dy },
+            ScreenInput::Combo {
+                key,
+                text,
+                modifiers,
+            } => Self::Combo {
+                key: key.map(key_name),
+                text,
+                ctrl: modifiers.ctrl,
+                alt: modifiers.alt,
+                shift: modifiers.shift,
+                meta: modifiers.logo,
+            },
             ScreenInput::Pointer { .. }
             | ScreenInput::Button { .. }
             | ScreenInput::Wheel { .. }
-            | ScreenInput::Combo { .. }
             | ScreenInput::Gesture { .. } => return Err(()),
         })
     }
@@ -680,8 +758,9 @@ impl pairly_plugins::screen::ScreenHost for ForeignScreen {
             .viewer_stopped(peer.to_string(), "the PC disconnected".into());
     }
 
-    fn started(&self, from: &pairly_core::PeerInfo, width: u32, height: u32) {
-        self.0.viewer_started(from.id.to_string(), width, height);
+    fn started(&self, from: &pairly_core::PeerInfo, screen: pairly_plugins::screen::ScreenStarted) {
+        self.0
+            .viewer_started(from.id.to_string(), screen.width, screen.height);
     }
 
     fn frame(&self, from: &pairly_core::PeerInfo, frame: pairly_plugins::screen::ScreenFrame) {
@@ -700,10 +779,13 @@ impl pairly_plugins::screen::ScreenHost for ForeignScreen {
     }
 }
 
-impl From<ScreenInputData> for pairly_plugins::screen::ScreenInput {
-    fn from(input: ScreenInputData) -> Self {
+/// What a phone does on a PC's screen: whole gestures (a PC has no live touches or phone keys).
+impl TryFrom<ScreenInputData> for pairly_plugins::screen::ScreenInput {
+    type Error = PairlyError;
+
+    fn try_from(input: ScreenInputData) -> Result<Self, PairlyError> {
         use pairly_plugins::screen::{ScreenInput, ScreenKey};
-        match input {
+        Ok(match input {
             ScreenInputData::Tap { x, y } => ScreenInput::Tap { x, y },
             ScreenInputData::LongPress { x, y } => ScreenInput::LongPress { x, y },
             ScreenInputData::Swipe {
@@ -729,6 +811,11 @@ impl From<ScreenInputData> for pairly_plugins::screen::ScreenInput {
             },
             ScreenInputData::Text { text } => ScreenInput::Text { text },
             ScreenInputData::Scroll { dx, dy } => ScreenInput::Scroll { dx, dy },
-        }
+            ScreenInputData::Touch { .. }
+            | ScreenInputData::ScrollAt { .. }
+            | ScreenInputData::Combo { .. } => {
+                return Err(pairly_core::CoreError::Violation("not for a PC's screen").into());
+            }
+        })
     }
 }

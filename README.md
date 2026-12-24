@@ -54,13 +54,15 @@ clipboard, media, screens and remote control, all end-to-end encrypted.
 - **Links** you send open in the browser on the other side; text is copied.
 
 ### 🖥️ Screens
-- **See and control your phone's screen** on the PC: click, type, scroll.
+- **See and control your phone's screen** on the PC: click, drag, type, scroll with the wheel or
+  touchpad, and paste (Ctrl+V) what you copied on the PC.
 - **See and control your PC's screen** on the phone, with zoom and rotate.
 - **PC to PC:** see and control your other computer (Linux ↔ Windows).
 - 🔊 **With sound:** you hear what plays on the shared screen (on Android 10 or newer, apps
   that forbid recording stay silent).
 - 🚀 **No "Start recording?" prompt, real touches:** set up once (below) and the phone shares
-  its screen straight away, with faster, more precise control and the phone's sound.
+  its screen straight away, with the phone's sound and live control: it follows your drags as
+  you make them, and takes shortcuts such as Ctrl+C and Alt+Tab.
 - 🎮 **Control mode (PC to PC):** press the ⌨ button, or go full screen, and *everything* goes
   to the other PC: the Windows/Super key, Alt+Tab, shortcuts, and touchpad swipes for switching
   desktops. Press **Ctrl+Alt** on their own and let go to get your keys back (Ctrl+Alt+anything
@@ -292,7 +294,8 @@ helper can't start, Pairly falls back to the usual prompt.
 
 > Starting the helper also grants Pairly the "write secure settings" permission, which it uses
 > only to switch wireless debugging on and off for that. The helper serves only Pairly: it
-> listens on the phone itself and refuses any other app.
+> listens on the phone itself and refuses any other app, and Pairly checks that it's really the
+> helper before sending it anything you type.
 
 ---
 

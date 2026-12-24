@@ -499,8 +499,8 @@ impl ScreenHost for Host {
     }
 
     // A phone's (or another PC's) screen, on this PC.
-    fn started(&self, from: &PeerInfo, width: u32, height: u32) {
-        self.with(|b| b.screens.viewer_started(from.id, width, height));
+    fn started(&self, from: &PeerInfo, screen: pairly_plugins::screen::ScreenStarted) {
+        self.with(|b| b.screens.viewer_started(from.id, screen));
     }
 
     fn frame(&self, from: &PeerInfo, frame: ScreenFrame) {

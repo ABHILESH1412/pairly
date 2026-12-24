@@ -163,7 +163,7 @@ pub fn open(
 
 impl Ui {
     fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        self.toasts.add_toast(crate::toast(text));
     }
 
     fn load(self: &Rc<Self>) {

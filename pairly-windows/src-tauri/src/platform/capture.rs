@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn encodes_a_picture() {
         let (w, h) = (64u32, 48u32);
-        let mut enc = Encoder::new(w, h).expect("encoder");
+        let mut enc = Encoder::new(w, h, false).expect("encoder");
         let picture = vec![128u8; (w * h * 4) as usize];
         let (data, key) = enc
             .encode(&picture, true)

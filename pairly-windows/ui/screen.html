@@ -15,6 +15,8 @@
     .status { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: #ccc; }
     .status[hidden] { display: none; }
     .status .big { font-size: 42px; margin-bottom: 10px; }
+    .status button { margin-top: 18px; border: none; border-radius: 999px; padding: 9px 22px; background: #534AB7; color: #fff; font: inherit; cursor: pointer; }
+    .status button[hidden] { display: none; }
     .keys { display: flex; justify-content: center; gap: 28px; padding: 8px; background: #1b1b1b; }
     .keys button { background: transparent; border: none; color: #ddd; font-size: 20px; width: 48px; height: 36px; border-radius: 10px; }
     .keys button:hover { background: #2c2c2c; }
@@ -29,7 +31,7 @@
     <div class="banner" id="banner" hidden><span id="banner-text"></span><button id="release">Release</button></div>
     <div class="stage">
       <canvas id="video" class="idle" tabindex="0" width="360" height="780"></canvas>
-      <div class="status" id="status"><div><div class="big">📲</div><div id="status-text">Asking the phone to share its screen…</div></div></div>
+      <div class="status" id="status"><div><div class="big">📲</div><div id="status-text">Asking the phone to share its screen…</div><button id="again" hidden>Try Again</button></div></div>
     </div>
     <div class="keys">
       <button data-key="back" title="Back (or right-click)">◁</button>

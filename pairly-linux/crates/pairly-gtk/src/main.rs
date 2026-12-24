@@ -35,6 +35,15 @@ use zbus::zvariant::Value;
 const APP_ID: &str = "io.github.abhilesh1412.Pairly";
 const APP_PATH: &str = "/io/github/abhilesh1412/Pairly";
 
+/// A toast with plain text. They read theirs as markup by default: a file named "Tom & Jerry"
+/// would show nothing, and a name from another device could style itself.
+fn toast(text: &str) -> relm4::adw::Toast {
+    relm4::adw::Toast::builder()
+        .use_markup(false)
+        .title(text)
+        .build()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--laser") {

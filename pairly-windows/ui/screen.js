@@ -1,7 +1,7 @@
 // A phone's (or another PC's) screen: its H.264 video, decoded on the GPU (WebCodecs), and what
 // you do here sent back: taps, swipes, keys and text to a phone; the mouse and keyboard as they
 // are to a PC. Messages from the backend: [kind][payload],
-// kind 1 started [width u32][height u32], 2 frame [flags][access unit] (flag 1 key frame,
+// kind 1 started [width u32][height u32][live u8: a phone that takes touches as they happen], 2 frame [flags][access unit] (flag 1 key frame,
 // 2 codec setup), 3 stopped [reason].
 
 const tauri = window.__TAURI__;
@@ -23,8 +23,11 @@ if (pc) {
   canvas.classList.add("pc");
 }
 
-function status(text) {
+const againButton = document.getElementById("again");
+
+function status(text, canRetry = false) {
   statusBox.hidden = !text;
+  againButton.hidden = !canRetry;
   if (text) statusText.textContent = text;
 }
 
@@ -164,8 +167,10 @@ for (const type of ["pointerdown", "keydown"]) {
   window.addEventListener(type, () => sound.context?.resume().catch(() => {}), true);
 }
 
-const channel = new tauri.core.Channel();
-channel.onmessage = (msg) => {
+/** Whether the phone takes touches, scrolling and shortcuts as they happen. */
+let live = false;
+
+function onMessage(msg) {
   const bytes = msg instanceof ArrayBuffer ? new Uint8Array(msg) : new Uint8Array(msg);
   if (!bytes.length) return;
   const kind = bytes[0];
@@ -173,7 +178,11 @@ channel.onmessage = (msg) => {
     const view = new DataView(bytes.buffer, bytes.byteOffset);
     canvas.width = view.getUint32(1);
     canvas.height = view.getUint32(5);
-    status(`Starting ${name}'s screen…`);
+    live = bytes[9] === 1;
+    clearTimeout(slowTimer);
+    // The picture is new from here on (the phone turned, or the sharing started over).
+    waitingForKey = true;
+    if (canvas.classList.contains("idle")) status(`Starting ${name}'s screen…`);
   } else if (kind === 2 && bytes.length > 2) {
     onFrame(bytes[1], bytes.subarray(2));
   } else if (kind === 4 && bytes.length > 6) {
@@ -183,18 +192,35 @@ channel.onmessage = (msg) => {
     sound.stop();
     const reason = new TextDecoder().decode(bytes.subarray(1));
     canvas.classList.add("idle");
-    status(`${name} stopped sharing${reason ? `: ${reason}` : ""}. Close this window, or open it again from Pairly.`);
+    clearTimeout(slowTimer);
+    status(`${name} stopped sharing${reason ? `: ${reason}` : ""}.`, true);
     decoder?.close?.();
     decoder = null;
+    waitingForKey = true;
   }
-};
+}
+
+/** Ask the device to share: when the window opens, and again with the button. */
+let slowTimer = null;
+function watch() {
+  const channel = new tauri.core.Channel();
+  channel.onmessage = onMessage;
+  status(pc ? `Waiting for ${name}…` : `Connecting to ${name}…`);
+  clearTimeout(slowTimer);
+  slowTimer = setTimeout(() => status(pc
+    ? `Still waiting for ${name}: it may be asking which screen to share.`
+    : `Still waiting for ${name}: unlock it, it may be asking to share its screen.`), 12000);
+  invoke("screen_watch", { id, channel }).catch((e) => {
+    clearTimeout(slowTimer);
+    status(String(e), true);
+  });
+}
+againButton.addEventListener("click", watch);
 
 if (!("VideoDecoder" in window)) {
   status("This version of WebView2 can't decode video. Update Microsoft Edge WebView2 and try again.");
 } else {
-  invoke("screen_watch", { id, channel })
-    .then(() => status(pc ? `Waiting for ${name}…` : `Waiting for ${name}… Accept the request on the phone.`))
-    .catch((e) => status(String(e)));
+  watch();
 }
 
 // ----- control -------------------------------------------------------------------------------
@@ -213,25 +239,88 @@ function inside(e) {
   return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
 }
 
-/** A phone: clicks and drags become taps, long presses and swipes; keys and text. */
+/** Wheel movement in steps: about 100 pixels or 3 lines each. */
+function wheelSteps(e) {
+  const per = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 1 / 10 : 100;
+  return [e.deltaX / per, e.deltaY / per];
+}
+
+/** At most `limit` UTF-8 bytes each, never splitting a character. */
+function pieces(text, limit) {
+  const out = [];
+  let piece = "", size = 0;
+  for (const c of text) {
+    const bytes = new TextEncoder().encode(c).length;
+    if (size + bytes > limit) {
+      out.push(piece);
+      piece = "";
+      size = 0;
+    }
+    piece += c;
+    size += bytes;
+  }
+  if (piece) out.push(piece);
+  return out;
+}
+
+/** A phone: the mouse is a finger, as it moves if the phone takes that (`live`), else as
+ *  finished taps, long presses and swipes; scrolling, keys, shortcuts and text. */
 function phoneControls() {
   const LONG_PRESS_MS = 500, TAP_SLOP = 8, MAX_POINTS = 120;
   let press = null;
+  // Live: where the finger is while it's down, and a move not sent yet (one per frame).
+  let finger = null, moveQueued = false;
+  const touch = (action, [x, y]) => send({ kind: "touch", action, x, y });
+  function sendMove() {
+    if (!moveQueued) return;
+    moveQueued = false;
+    if (finger) touch("move", finger);
+  }
 
   canvas.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     canvas.setPointerCapture(e.pointerId);
+    if (live) {
+      finger = at(e);
+      touch("down", finger);
+      return;
+    }
     press = { t: performance.now(), x: e.clientX, y: e.clientY, points: [at(e)], moved: false };
   });
 
   canvas.addEventListener("pointermove", (e) => {
+    if (finger) {
+      finger = at(e);
+      if (!moveQueued) {
+        moveQueued = true;
+        requestAnimationFrame(sendMove);
+      }
+      return;
+    }
     if (!press) return;
     if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > TAP_SLOP) press.moved = true;
-    if (press.moved && press.points.length < MAX_POINTS) press.points.push(at(e));
+    if (!press.moved) return;
+    press.points.push(at(e));
+    // A long drag keeps its whole path, with fewer points.
+    if (press.points.length >= 2 * MAX_POINTS) press.points = press.points.filter((_, i) => i % 2 === 0);
+  });
+
+  // The system took the pointer away: not a touch after all.
+  canvas.addEventListener("pointercancel", () => {
+    moveQueued = false;
+    if (finger) touch("cancel", finger);
+    finger = press = null;
   });
 
   canvas.addEventListener("pointerup", (e) => {
-    if (!press || e.button !== 0) return;
+    if (e.button !== 0) return;
+    if (finger) {
+      sendMove();
+      touch("up", at(e));
+      finger = null;
+      return;
+    }
+    if (!press) return;
     const p = press;
     press = null;
     const ms = Math.round(performance.now() - p.t);
@@ -250,13 +339,25 @@ function phoneControls() {
     send({ kind: "key", key: "back" });
   });
 
-  // The wheel scrolls: a short swipe from the pointer.
+  // The wheel scrolls where the pointer is. Without live scrolling: steps gathered into one
+  // swipe at a time (each takes a moment to perform there, and they'd pile up).
+  let gathered = 0, swipeTimer = null;
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     const [x, y] = at(e);
-    const steps = Math.max(-3, Math.min(3, e.deltaY / 100));
-    const to = Math.min(0.98, Math.max(0.02, y - steps * 0.12));
-    send({ kind: "swipe", points: [[x, y], [x, to]], duration_ms: 120 });
+    const [dx, dy] = wheelSteps(e);
+    if (live) {
+      send({ kind: "scroll_at", x, y, dx, dy });
+      return;
+    }
+    gathered += dy;
+    swipeTimer ??= setTimeout(() => {
+      const steps = Math.max(-4, Math.min(4, gathered));
+      gathered = 0;
+      swipeTimer = null;
+      const to = Math.min(0.98, Math.max(0.02, y - steps * 0.12));
+      if (Math.abs(to - y) > 0.005) send({ kind: "swipe", points: [[x, y], [x, to]], duration_ms: 120 });
+    }, 150);
   }, { passive: false });
 
   // Typing goes to the phone's focused text field (letters gathered briefly into one message).
@@ -271,10 +372,25 @@ function phoneControls() {
       ArrowRight: "right", ArrowUp: "up", ArrowDown: "down", Escape: "back" };
     if (e.ctrlKey && e.key.toLowerCase() === "v") {
       e.preventDefault();
-      navigator.clipboard?.readText?.().then((t) => t && send({ kind: "text", text: t.slice(0, 1000) })).catch(() => {});
+      flushText();
+      navigator.clipboard?.readText?.().then((t) => {
+        for (const text of pieces(t.replace(/\r\n?/g, "\n").slice(0, 50000), 900)) send({ kind: "text", text });
+      }).catch(() => {});
       return;
     }
-    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    // Shortcuts, and keys a phone's own buttons don't have, only for one that takes them.
+    const altGr = e.getModifierState?.("AltGraph");
+    const shortcut = !altGr && (e.ctrlKey || e.altKey || e.metaKey);
+    const plain = !shortcut && !e.shiftKey;
+    if (live && e.key !== "Escape" && (shortcut || (e.key.length > 1 && !(plain && keys[e.key])))) {
+      const input = pcKey(e);
+      if (!input) return;
+      e.preventDefault();
+      flushText();
+      send(input);
+      return;
+    }
+    if (shortcut) return;
     if (keys[e.key]) {
       e.preventDefault();
       flushText();
@@ -360,9 +476,8 @@ function pcControls() {
 
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
-    // In wheel steps: about 100 pixels or 3 lines each.
-    const per = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 1 / 10 : 100;
-    send({ kind: "wheel", dx: e.deltaX / per, dy: e.deltaY / per });
+    const [dx, dy] = wheelSteps(e);
+    send({ kind: "wheel", dx, dy });
   }, { passive: false });
 
   window.addEventListener("keydown", (e) => {

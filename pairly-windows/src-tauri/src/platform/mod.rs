@@ -112,6 +112,34 @@ pub fn open(target: &str) {
     }
 }
 
+/// Kinds of files that only show or play something. Everything else (programs, scripts,
+/// shortcuts, installers, and whatever Windows learns to run next) isn't opened by itself.
+pub fn is_document(path: &std::path::Path) -> bool {
+    const DOCUMENTS: &[&str] = &[
+        "3gp", "aac", "amr", "avi", "bmp", "csv", "flac", "gif", "heic", "ics", "jpeg", "jpg",
+        "m4a", "mkv", "mov", "mp3", "mp4", "oga", "ogg", "opus", "pdf", "png", "txt", "vcf", "wav",
+        "webm", "webp",
+    ];
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| DOCUMENTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Mark a file as coming from the internet, as browsers do: Windows then checks it and warns
+/// before running it.
+pub fn mark_from_internet(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        if let Err(e) = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+            tracing::debug!(error = %e, "couldn't mark {}", path.display());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
 /// Open the folder holding `path`, with the file selected.
 pub fn show_in_folder(path: &std::path::Path) {
     #[cfg(windows)]
@@ -127,5 +155,29 @@ pub fn show_in_folder(path: &std::path::Path) {
         .spawn();
     if let Err(e) = result {
         tracing::warn!(error = %e, "couldn't show {}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_document;
+    use std::path::Path;
+
+    #[test]
+    fn programs_are_not_documents() {
+        for name in ["photo.JPG", "a.b.pdf", "contact.vcf"] {
+            assert!(is_document(Path::new(name)), "{name}");
+        }
+        for name in [
+            "invoice.pdf.exe",
+            "a.lnk",
+            "a.bat",
+            "a.js",
+            "a.html",
+            "pdf",
+            "a.pdf .",
+        ] {
+            assert!(!is_document(Path::new(name)), "{name}");
+        }
     }
 }

@@ -1283,7 +1283,7 @@ impl Node {
 
     /// Control the PC's screen being watched: taps, drags, scrolling, keys, text.
     pub fn screen_input(&self, device: String, input: ScreenInputData) -> Result<(), PairlyError> {
-        Ok(self.screen.input(parse_id(&device)?, input.into())?)
+        Ok(self.screen.input(parse_id(&device)?, input.try_into()?)?)
     }
 
     /// Whether `device` watches through the internet relay: share a lighter stream then.
@@ -1292,13 +1292,20 @@ impl Node {
     }
 
     /// This phone's screen recording started (`width` × `height` pixels): tell the PC.
+    /// `live`: touches, scrolling and shortcuts can be performed as they happen.
     pub fn screen_started(
         &self,
         device: String,
         width: u32,
         height: u32,
+        live: bool,
     ) -> Result<(), PairlyError> {
-        Ok(self.screen.started(parse_id(&device)?, width, height)?)
+        let screen = pairly_plugins::screen::ScreenStarted {
+            width,
+            height,
+            live,
+        };
+        Ok(self.screen.started(parse_id(&device)?, screen)?)
     }
 
     /// One encoded H.264 access unit for the PC (`key`: a key frame; `config`: SPS/PPS).
@@ -1342,7 +1349,6 @@ impl Node {
         Ok(self.camera.stopped(parse_id(&device)?, &reason)?)
     }
 
-    /// Sharing ended on this phone (or never started), and why.
     /// The phone's sound while sharing its screen: 16-bit little-endian samples, channels
     /// interleaved.
     pub fn screen_audio(
@@ -1360,6 +1366,7 @@ impl Node {
         Ok(self.screen.audio(parse_id(&device)?, &audio)?)
     }
 
+    /// Sharing ended on this phone (or never started), and why.
     pub fn screen_stopped(&self, device: String, reason: String) -> Result<(), PairlyError> {
         Ok(self.screen.stopped(parse_id(&device)?, &reason)?)
     }

@@ -357,20 +357,22 @@ async fn screen_open(backend: Backends<'_>, id: String) -> Answer {
     let peer = backend::parse(&id).map_err(text)?;
     let name = backend.device_name(peer);
     let pc = backend.is_pc(peer);
-    if !pc {
-        // A phone plugged in with USB debugging shares without its prompt.
-        pairly_plugins::screen_helper::start_helpers(screen::Screens::adb_command).await;
-    }
     backend.screens.open_viewer(peer, &name, pc).map_err(text)
 }
 
+/// The viewer window asks for the screen (when it opens, and with Try Again).
 #[tauri::command]
-fn screen_watch(
+async fn screen_watch(
     backend: Backends<'_>,
     id: String,
     channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
 ) -> Answer {
     let peer = backend::parse(&id).map_err(text)?;
+    if !backend.is_pc(peer) {
+        // A phone plugged in with USB debugging gets the screen helper first: it shares without
+        // its prompt and takes touches as they happen.
+        pairly_plugins::screen_helper::start_helpers(screen::Screens::adb_command).await;
+    }
     backend.screens.watch(peer, channel).map_err(text)
 }
 

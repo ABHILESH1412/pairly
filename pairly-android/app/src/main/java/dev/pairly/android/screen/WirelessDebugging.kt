@@ -6,6 +6,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -129,6 +131,8 @@ object WirelessDebugging {
     @Synchronized
     fun startHelper(context: Context): Boolean {
         if (!paired(context)) return false
+        // Wireless debugging only works on Wi-Fi: don't keep the PC waiting for it elsewhere.
+        if (!onWifi(context)) return false
         val resolver = context.contentResolver
         val wasOn = Settings.Global.getInt(resolver, ADB_WIFI, 0) == 1
         if (!wasOn) {
@@ -152,6 +156,14 @@ object WirelessDebugging {
         }
     }
 
+    @Suppress("DEPRECATION") // allNetworks: the default network may be mobile data with Wi-Fi up
+    private fun onWifi(context: Context): Boolean {
+        val networks = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        return networks.allNetworks.any {
+            networks.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+    }
+
     /**
      * Replaces a helper already running (maybe an older one) and grants Pairly the setting.
      * Not `pkill -f` to stop the old one: that matches the shell running this very command (its
@@ -163,7 +175,7 @@ object WirelessDebugging {
             "case \"\$(tr \"\\0\" \" \" < /proc/\$p/cmdline)\" in *$HELPER*) kill \$p;; esac; done; "
         return "pm grant ${context.packageName} ${Manifest.permission.WRITE_SECURE_SETTINGS}; " +
             stop + "sleep 0.3; " +
-            "CLASSPATH='$apk' setsid app_process / $HELPER --uid ${Process.myUid()} </dev/null >/dev/null 2>&1 & " +
+            "CLASSPATH='$apk' setsid app_process / $HELPER --uid ${Process.myUid()} --apk '$apk' </dev/null >/dev/null 2>&1 & " +
             // The plain "shell:" service kills the command's process group when it ends: wait
             // for setsid to have moved the helper out of it first.
             "sleep 1"

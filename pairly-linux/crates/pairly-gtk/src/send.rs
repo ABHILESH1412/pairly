@@ -157,6 +157,7 @@ fn picker(
             "computer-symbolic"
         };
         let row = adw::ActionRow::builder()
+            .use_markup(false)
             .title(&device.name)
             .activatable(true)
             .build();

@@ -166,7 +166,8 @@ pub struct FilesPlugin {
 }
 
 /// Resolve a peer-supplied relative path inside `root`, refusing anything that escapes it.
-/// `must_exist`: the path itself must exist (else only its parent must).
+/// `must_exist`: the path itself must exist, and a link is followed to what it points to. Else
+/// only its parent must, and the result names the entry itself (a link stays a link).
 pub fn resolve(root: &Path, rel: &str, must_exist: bool) -> std::result::Result<PathBuf, String> {
     let mut path = root.to_path_buf();
     for part in rel.split('/').filter(|p| !p.is_empty()) {
@@ -251,7 +252,11 @@ pub fn run(root: &Path, op: FileOp, rules: Rules) -> Answer {
             data,
             create,
         } => {
-            let target = resolve(root, &path, !create)?;
+            let mut target = resolve(root, &path, !create)?;
+            if target.is_symlink() {
+                // Writing goes through a link: only to somewhere inside the share.
+                target = resolve(root, &path, true)?;
+            }
             let file = fs::OpenOptions::new()
                 .write(true)
                 .create(create)
@@ -265,8 +270,9 @@ pub fn run(root: &Path, op: FileOp, rules: Rules) -> Answer {
             if path.split('/').all(str::is_empty) {
                 return Err("refusing to delete the whole storage".into());
             }
-            let target = resolve(root, &path, true)?;
-            if target.is_dir() {
+            // The entry itself: deleting a link leaves what it points to alone.
+            let target = resolve(root, &path, false)?;
+            if fs::symlink_metadata(&target).map_err(err)?.is_dir() {
                 fs::remove_dir_all(target).map_err(err)?;
             } else {
                 fs::remove_file(target).map_err(err)?;
@@ -278,7 +284,7 @@ pub fn run(root: &Path, op: FileOp, rules: Rules) -> Answer {
             Ok(FileAnswer::Done)
         }
         FileOp::Rename { from, to } => {
-            let from = resolve(root, &from, true)?;
+            let from = resolve(root, &from, false)?;
             let to = resolve(root, &to, false)?;
             if to.exists() {
                 return Err("something with that name already exists".into());
@@ -475,6 +481,27 @@ mod tests {
             "symlink out of the root"
         );
         assert!(resolve(&root, "a\\..\\b", false).is_err());
+
+        // Nor by writing through the link; deleting it leaves its target alone.
+        let write = |path: &str| FileOp::Write {
+            path: path.into(),
+            offset: 0,
+            data: b"y".to_vec(),
+            create: true,
+        };
+        let delete = |path: &str| FileOp::Delete { path: path.into() };
+        assert!(run(&root, write("link"), Rules::ALL).is_err());
+        assert_eq!(fs::read(dir.path().join("secret")).unwrap(), b"x");
+        assert_eq!(run(&root, delete("link"), Rules::ALL), Ok(FileAnswer::Done));
+        assert!(dir.path().join("secret").exists());
+        fs::create_dir(root.join("Photos")).unwrap();
+        fs::write(root.join("Photos/a.jpg"), "a").unwrap();
+        std::os::unix::fs::symlink(root.join("Photos"), root.join("album")).unwrap();
+        assert_eq!(
+            run(&root, delete("album"), Rules::ALL),
+            Ok(FileAnswer::Done)
+        );
+        assert!(root.join("Photos/a.jpg").exists() && !root.join("album").is_symlink());
 
         // Write, read, list, rename, delete.
         assert_eq!(

@@ -405,7 +405,6 @@ impl Dial {
     }
 }
 
-/// Head start each candidate gets before the next one is dialed.
 /// Inbound connections allowed in their handshake at once; more are dropped unanswered, so a
 /// flood of half-open connections can't pile up.
 const MAX_INBOUND_HANDSHAKES: usize = 16;
@@ -414,6 +413,7 @@ const MAX_PENDING_PAIRINGS: usize = 3;
 /// After an incoming request is declined or ignored, refuse new ones this long (the device ID
 /// is free to change, so this is per node, not per device).
 const PAIRING_COOLDOWN: Duration = Duration::from_secs(10);
+/// Head start each candidate gets before the next one is dialed.
 const DIAL_STAGGER: Duration = Duration::from_millis(200);
 /// First retry delay when moving to a better link fails (doubles up to the maximum).
 const UPGRADE_RETRY: Duration = Duration::from_secs(10);
@@ -422,6 +422,10 @@ const UPGRADE_RETRY: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// ...and a faster link when a slower one arrives (a live local link answers in milliseconds).
 const FASTER_LINK_PROBE: Duration = Duration::from_secs(2);
+/// Unpaired devices remembered at once, and addresses per device: anyone on the network can
+/// announce as many as they like.
+const MAX_DISCOVERED: usize = 256;
+const MAX_ADDRESSES: usize = 16;
 const UPGRADE_RETRY_MAX: Duration = Duration::from_secs(300);
 
 struct Inner {
@@ -527,13 +531,21 @@ impl Inner {
         if id == self.device_id() {
             return;
         }
+        let known = self.is_paired(&id);
         let first = {
             let mut st = self.lock();
-            if st.shutdown {
+            if st.shutdown
+                || (!known
+                    && st.candidates.len() >= MAX_DISCOVERED
+                    && !st.candidates.contains_key(&id))
+            {
                 return;
             }
             let list = st.candidates.entry(id).or_default();
             if !list.contains(&c) {
+                if list.len() >= MAX_ADDRESSES {
+                    list.remove(0);
+                }
                 list.push(c.clone());
             }
             list.len() == 1

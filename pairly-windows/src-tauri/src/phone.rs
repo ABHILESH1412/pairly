@@ -127,7 +127,13 @@ impl Backend {
         let name = if name.is_empty() { "attachment" } else { name };
         let target = Self::free_name(&self.downloads, name);
         std::fs::write(&target, &data)?;
-        crate::platform::open(&target.to_string_lossy());
+        crate::platform::mark_from_internet(&target);
+        // Anyone can send a message: never start a program from one, only show where it is.
+        if crate::platform::is_document(&target) {
+            crate::platform::open(&target.to_string_lossy());
+        } else {
+            crate::platform::show_in_folder(&target);
+        }
         Ok(AttachmentView {
             url: None,
             path: Some(target.display().to_string()),

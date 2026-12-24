@@ -55,7 +55,13 @@ const MATCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bytes per message through a pipe (the Worker takes up to 256 KiB).
 const CHUNK: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 256 * 1024;
-const PIPE_BUFFER: usize = 256 * 1024;
+/// Little is held here and in the system's send buffer: a live stream notices that it's behind
+/// by its packets waiting in the session, not by megabytes already on their way.
+const PIPE_BUFFER: usize = 64 * 1024;
+const MAX_UNSENT: u32 = 64 * 1024;
+/// A message the network doesn't take in this long: the connection is gone.
+const SEND_WAIT: Duration = Duration::from_secs(30);
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -277,7 +283,10 @@ async fn open(addr: &WsRelayAddr, url: String) -> Result<Ws, OpenError> {
     );
     match timeout(CONNECT_TIMEOUT, connect).await {
         Err(_) => Err(OpenError::Other("the relay didn't answer".into())),
-        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Ok((ws, _))) => {
+            limit_unsent(&ws);
+            Ok(ws)
+        }
         Ok(Err(tungstenite::Error::Http(response))) => Err(match response.status().as_u16() {
             401 | 403 => OpenError::Denied,
             404 => OpenError::NoPeer,
@@ -286,6 +295,24 @@ async fn open(addr: &WsRelayAddr, url: String) -> Result<Ws, OpenError> {
         }),
         Ok(Err(e)) => Err(other(&e)),
     }
+}
+
+/// Keep the system from taking megabytes it can't send yet (see [`PIPE_BUFFER`]). It doesn't
+/// limit the speed: what's on its way unacknowledged doesn't count.
+fn limit_unsent(ws: &Ws) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let tcp = match ws.get_ref() {
+            MaybeTlsStream::Plain(tcp) => tcp,
+            MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
+            _ => return,
+        };
+        if let Err(e) = socket2::SockRef::from(tcp).set_tcp_notsent_lowat(MAX_UNSENT) {
+            debug!(error = %e, "can't limit unsent data");
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = (ws, MAX_UNSENT);
 }
 
 /// Wait for the relay to join a call.
@@ -370,45 +397,60 @@ fn pipe(ws: Ws) -> BoxDuplex {
     Box::new(theirs)
 }
 
-async fn bridge(mut ws: Ws, local: DuplexStream) {
+async fn bridge(ws: Ws, local: DuplexStream) {
+    let (mut sink, mut stream) = ws.split();
     let (mut from_session, mut to_session) = tokio::io::split(local);
-    let mut buf = vec![0u8; CHUNK];
-    let mut keepalive = Keepalive::new();
-    let reason = loop {
-        tokio::select! {
-            n = from_session.read(&mut buf) => match n {
-                Ok(0) | Err(_) => break "closed here",
-                Ok(n) => {
-                    if ws.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
-                        break "the relay connection failed";
-                    }
+    let keepalive = Mutex::new(Keepalive::new());
+    let keepalive = || keepalive.lock().unwrap_or_else(PoisonError::into_inner);
+    // Each direction on its own: a slow upload (a phone's screen over a mobile connection)
+    // mustn't hold up what arrives (the touches on it).
+    let sending = async {
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let deadline = keepalive().deadline();
+            let message = tokio::select! {
+                n = from_session.read(&mut buf) => match n {
+                    Ok(0) | Err(_) => return "closed here",
+                    Ok(n) => Message::Binary(buf[..n].to_vec().into()),
+                },
+                () = NETWORK_CHANGED.notified() => {
+                    keepalive().check_now();
+                    continue;
                 }
-            },
-            msg = ws.next() => match msg {
-                Some(Ok(Message::Binary(data))) => {
-                    keepalive.heard();
-                    if to_session.write_all(&data).await.is_err() {
-                        break "closed here";
-                    }
-                }
-                Some(Ok(Message::Close(_))) | None => break "the other side left",
-                Some(Err(_)) => break "the relay connection failed",
-                Some(Ok(_)) => keepalive.heard(),
-            },
-            () = NETWORK_CHANGED.notified() => keepalive.check_now(),
-            () = sleep_until(keepalive.deadline()) => match keepalive.due() {
-                Err(()) => break "no answer to ping",
-                Ok(true) => {
-                    if ws.send(ping()).await.is_err() {
-                        break "the relay connection failed";
-                    }
-                }
-                Ok(false) => {}
-            },
+                () = sleep_until(deadline) => match keepalive().due() {
+                    Err(()) => return "no answer to ping",
+                    Ok(true) => ping(),
+                    Ok(false) => continue,
+                },
+            };
+            match timeout(SEND_WAIT, sink.send(message)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return "the relay connection failed",
+                Err(_) => return "the relay connection is stuck",
+            }
         }
     };
+    let receiving = async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Binary(data))) => {
+                    keepalive().heard();
+                    if to_session.write_all(&data).await.is_err() {
+                        return "closed here";
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => return "the other side left",
+                Some(Err(_)) => return "the relay connection failed",
+                Some(Ok(_)) => keepalive().heard(),
+            }
+        }
+    };
+    let reason = tokio::select! {
+        r = sending => r,
+        r = receiving => r,
+    };
     debug!(reason, "relay call ended");
-    let _ = ws.close(None).await;
+    let _ = timeout(CLOSE_WAIT, sink.close()).await;
     let _ = to_session.shutdown().await;
 }
 
@@ -678,6 +720,53 @@ mod tests {
         ] {
             assert!(bad.parse::<WsRelayAddr>().is_err(), "{bad}");
         }
+    }
+
+    /// A slow upload mustn't hold up what arrives: a phone sending its screen over a mobile
+    /// connection still has to hear the touches.
+    #[tokio::test]
+    async fn receiving_goes_on_while_sending_is_stuck() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let port = listener.local_addr().map_or(0, |a| a.port());
+        // A relay that never reads, but keeps passing messages on.
+        let relay = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap_or_else(|e| panic!("{e}"));
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for n in 0..50u8 {
+                let _ = ws.send(Message::Binary(vec![n].into())).await;
+            }
+            std::future::pending::<()>().await;
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        limit_unsent(&ws);
+        let (mut from_relay, mut to_relay) = tokio::io::split(pipe(ws));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let upload = tokio::spawn({
+            let sent = sent.clone();
+            async move {
+                while to_relay.write_all(&[7; 16 * 1024]).await.is_ok() {
+                    sent.fetch_add(16 * 1024, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        let mut got = [0u8; 50];
+        let all = timeout(Duration::from_secs(5), from_relay.read_exact(&mut got)).await;
+        let sent = sent.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            all.is_ok_and(|r| r.is_ok()),
+            "stuck behind the upload ({sent} bytes)"
+        );
+        assert_eq!(got.to_vec(), (0..50).collect::<Vec<u8>>());
+        eprintln!("accepted {sent} bytes before pushing back");
+        upload.abort();
+        relay.abort();
     }
 
     #[test]

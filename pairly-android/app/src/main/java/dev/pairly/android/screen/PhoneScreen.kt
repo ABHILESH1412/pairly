@@ -55,13 +55,25 @@ class PhoneScreen(context: Context) : ScreenHandler {
             throw PairlyException.Failed("the screen is already shared with another device")
         }
         // The screen helper (started over adb) shares without asking; starting it may take a
-        // few seconds, so not on the caller's thread.
+        // few seconds, so not on the caller's thread. One at a time; a PC that gives up
+        // meanwhile isn't shared with after all.
+        wanted = deviceId
         kotlin.concurrent.thread(name = "pairly-share-start") {
-            if (ScreenShareService.device == null && ShellScreen.start(context, deviceId, deviceName)) return@thread
-            runCatching { askToShare(deviceId, deviceName) }
-                .onFailure { Pairly.screenStopped(deviceId, it.message ?: it.javaClass.simpleName) }
+            synchronized(starting) {
+                val stillWanted = { wanted == deviceId }
+                if (!stillWanted()) return@thread
+                if (ScreenShareService.device == null && ShellScreen.start(context, deviceId, deviceName, stillWanted)) return@thread
+                if (!stillWanted()) return@thread
+                runCatching { askToShare(deviceId, deviceName) }
+                    .onFailure { Pairly.screenStopped(deviceId, it.message ?: it.javaClass.simpleName) }
+            }
         }
     }
+
+    /** The PC waiting for this screen (or watching it). */
+    @Volatile
+    private var wanted: String? = null
+    private val starting = Any()
 
     /** Android's "Start recording?" way: on the screen, or through a notification. */
     private fun askToShare(deviceId: String, deviceName: String) {
@@ -76,6 +88,10 @@ class PhoneScreen(context: Context) : ScreenHandler {
     }
 
     override fun stopSharing(deviceId: String) {
+        if (wanted == deviceId) {
+            wanted = null
+            NotificationManagerCompat.from(context).cancel(ASK_ID)
+        }
         if (ShellScreen.device == deviceId) ShellScreen.stop(context)
         if (ScreenShareService.device == deviceId) ScreenShareService.stop(context)
     }
@@ -335,7 +351,7 @@ class ScreenShareService : Service() {
             null,
             handler,
         )
-        Pairly.screenStarted(target, w, h)
+        Pairly.screenStarted(target, w, h, live = false)
         Log.i(PhoneScreen.TAG, "sharing the screen at ${w}x$h${if (internet) " over the internet" else ""}")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED

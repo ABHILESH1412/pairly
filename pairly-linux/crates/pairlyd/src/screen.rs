@@ -2,8 +2,8 @@
 //!
 //! **A phone's screen on this PC:** asking for it starts `pairly-gtk --screen` (the viewer),
 //! the phone's video goes to it, and what you do in its window goes back to the phone. Frames
-//! pass through a short queue: if the viewer falls behind, new frames are dropped rather than
-//! piling up. Closing the window stops the phone's sharing; the phone stopping (or leaving)
+//! pass through a short queue: if the viewer falls behind, frames are dropped up to the next key
+//! frame rather than piling up. Closing the window stops the phone's sharing; the phone stopping (or leaving)
 //! tells the window why.
 //!
 //! **This PC's screen on a phone or another PC:** one asking starts `pairly-gtk --cast` (the
@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
@@ -24,7 +25,7 @@ use pairly_plugins::input::{
 };
 use pairly_plugins::screen::{
     ScreenAction, ScreenAudio, ScreenFrame, ScreenHost, ScreenInput, ScreenKey, ScreenPlugin,
-    SwipeDirection,
+    ScreenStarted, SwipeDirection, TouchAction,
 };
 use tracing::{debug, info, warn};
 
@@ -43,6 +44,20 @@ struct Viewer {
     tx: SyncSender<Vec<u8>>,
     /// Tells this viewer apart from a newer one for the same phone.
     id: u64,
+    /// It missed a frame: the next ones can't be decoded until a key frame.
+    skipping: Arc<AtomicBool>,
+}
+
+/// What a message to the viewer is, for when its queue is full.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Must arrive: the start, the end and codec setup.
+    Needed,
+    /// A picture that decoding can start from.
+    KeyFrame,
+    /// A picture that needs the ones before it.
+    Frame,
+    Sound,
 }
 
 /// This PC's screen being sent to a phone.
@@ -193,7 +208,12 @@ impl LinuxScreen {
                     cast.height = height.max(1);
                 }
                 self.notify_cast(peer);
-                if let Err(e) = plugin.started(peer.id, w, h) {
+                let screen = ScreenStarted {
+                    width: w,
+                    height: h,
+                    live: false,
+                };
+                if let Err(e) = plugin.started(peer.id, screen) {
                     warn!(device = %peer.id, error = %e, "can't start sharing the screen");
                 }
                 false
@@ -385,6 +405,29 @@ impl LinuxScreen {
                 pc.press(PointerButton { button, action });
             }
             ScreenInput::Wheel { dx, dy } => pc.scroll(dx * WHEEL_STEP, dy * WHEEL_STEP),
+            // A finger as it moves: the left button (this PC doesn't ask for these).
+            ScreenInput::Touch { action, x, y } => self.control(
+                from,
+                match action {
+                    TouchAction::Move => ScreenInput::Pointer { x, y },
+                    TouchAction::Down => ScreenInput::Button {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                        action: ButtonAction::Press,
+                    },
+                    TouchAction::Up | TouchAction::Cancel => ScreenInput::Button {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                        action: ButtonAction::Release,
+                    },
+                },
+            ),
+            ScreenInput::ScrollAt { x, y, dx, dy } => {
+                pc.place(monitor, x, y);
+                pc.scroll(dx * WHEEL_STEP, dy * WHEEL_STEP);
+            }
             ScreenInput::Combo {
                 key,
                 text,
@@ -421,16 +464,50 @@ impl LinuxScreen {
     }
 
     /// Open the viewer for `peer` (named `name`; `pc`: another PC, controlled with the mouse
-    /// and keyboard rather than touches) and ask it to share.
-    pub fn open(self: &Arc<Self>, peer: DeviceId, name: &str, pc: bool) -> Result<(), String> {
+    /// and keyboard rather than touches) and ask it to share. The window opens right away;
+    /// asking may take a few seconds (see [`Self::ask`]).
+    pub async fn open(
+        self: &Arc<Self>,
+        peer: DeviceId,
+        name: &str,
+        pc: bool,
+    ) -> Result<(), String> {
         let plugin = self.plugin().ok_or("screen sharing isn't running")?;
-        // Ask first: it fails right away over Bluetooth.
-        plugin
-            .request(peer, ScreenAction::Start)
-            .map_err(|e| e.to_string())?;
-        if self.lock().contains_key(&peer) {
-            return Ok(()); // already watching: the phone just asks again
+        // Not over Bluetooth: say so instead of opening a window.
+        plugin.require_link(peer).map_err(|e| e.to_string())?;
+        if !self.lock().contains_key(&peer) {
+            self.open_viewer(peer, name, pc)?;
         }
+        self.ask(peer, pc).await
+    }
+
+    /// Ask `peer` to share its screen, if its viewer is still open once that's possible: a
+    /// phone plugged in with USB debugging first gets the screen helper, to share without its
+    /// prompt and take touches as they happen.
+    async fn ask(&self, peer: DeviceId, pc: bool) -> Result<(), String> {
+        if !pc {
+            pairly_plugins::screen_helper::start_helpers(|| {
+                crate::sandbox::host_tokio_command("adb")
+            })
+            .await;
+        }
+        if !self.lock().contains_key(&peer) {
+            return Ok(()); // closed meanwhile
+        }
+        let asked = self
+            .plugin()
+            .ok_or("screen sharing isn't running".to_owned())
+            .and_then(|p| {
+                p.request(peer, ScreenAction::Start)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = &asked {
+            self.to_viewer(peer, message(STOPPED, e.as_bytes()), Kind::Needed);
+        }
+        asked
+    }
+
+    fn open_viewer(self: &Arc<Self>, peer: DeviceId, name: &str, pc: bool) -> Result<(), String> {
         let mut child = crate::desktop_env::command(crate::laser::gtk_binary())
             .args(["--screen", name])
             .args(pc.then_some("--pc"))
@@ -448,7 +525,13 @@ impl LinuxScreen {
             *n += 1;
             *n
         };
-        self.lock().insert(peer, Viewer { tx, id });
+        let viewer = Viewer {
+            tx,
+            id,
+            skipping: Arc::default(),
+        };
+        self.lock().insert(peer, viewer);
+        let runtime = tokio::runtime::Handle::current();
         info!(device = %peer, "showing the device's screen");
 
         std::thread::Builder::new()
@@ -462,7 +545,12 @@ impl LinuxScreen {
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { break };
                     let Some(this) = this.upgrade() else { break };
-                    this.handle_viewer_line(peer, &line);
+                    if line.trim() == "start" {
+                        // "Try Again" in the window.
+                        runtime.spawn(async move { this.ask(peer, pc).await });
+                    } else {
+                        this.handle_viewer_line(peer, &line);
+                    }
                 }
                 let _ = child.wait();
                 // The window closed: stop the phone's sharing, unless a newer viewer took over.
@@ -499,19 +587,26 @@ impl LinuxScreen {
         }
     }
 
-    /// Queue a message for `peer`'s viewer; frames are dropped if it's behind, others wait.
-    fn to_viewer(&self, peer: DeviceId, msg: Vec<u8>, droppable: bool) {
-        let tx = match self.lock().get(&peer) {
-            Some(v) => v.tx.clone(),
+    /// Queue a message for `peer`'s viewer. If it's behind, needed ones wait, sound is dropped,
+    /// and a dropped frame takes the ones that build on it along.
+    fn to_viewer(&self, peer: DeviceId, msg: Vec<u8>, kind: Kind) {
+        let (tx, skipping) = match self.lock().get(&peer) {
+            Some(v) => (v.tx.clone(), v.skipping.clone()),
             None => return,
         };
+        if kind == Kind::Frame && skipping.load(Ordering::Relaxed) {
+            return;
+        }
         match tx.try_send(msg) {
+            Ok(()) if kind == Kind::KeyFrame => skipping.store(false, Ordering::Relaxed),
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-            Err(TrySendError::Full(msg)) => {
-                if !droppable {
+            Err(TrySendError::Full(msg)) => match kind {
+                Kind::Needed => {
                     let _ = tx.send(msg);
                 }
-            }
+                Kind::KeyFrame | Kind::Frame => skipping.store(true, Ordering::Relaxed),
+                Kind::Sound => {}
+            },
         }
     }
 }
@@ -525,7 +620,8 @@ fn write_loop(mut stdin: ChildStdin, rx: &std::sync::mpsc::Receiver<Vec<u8>>) {
 }
 
 /// `tap x y`, `long x y`, `swipe ms x y x y…`, `key back|home|recents|enter|backspace`,
-/// `text …` (a phone's screen); `move x y`, `button left|right|middle press|release|click x y`,
+/// `text …`, `paste …` (`\n` for a line break, `\\` for a backslash) and, when it takes them
+/// live, `touch down|move|up|cancel x y`, `scroll x y dx dy` (a phone's screen); `move x y`, `button left|right|middle press|release|click x y`,
 /// `wheel dx dy`, `combo ctrl+alt+shift+super|- [key <name>|text <text>]` (a PC's).
 fn parse_input(line: &str) -> Option<ScreenInput> {
     let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -575,6 +671,32 @@ fn parse_input(line: &str) -> Option<ScreenInput> {
         "text" if !rest.is_empty() => ScreenInput::Text {
             text: rest.to_owned(),
         },
+        "paste" if !rest.is_empty() => ScreenInput::Text {
+            text: unescape(rest),
+        },
+        "touch" => {
+            let (action, at) = rest.split_once(' ')?;
+            let action = match action {
+                "down" => TouchAction::Down,
+                "move" => TouchAction::Move,
+                "up" => TouchAction::Up,
+                "cancel" => TouchAction::Cancel,
+                _ => return None,
+            };
+            let (x, y) = at.split_once(' ')?;
+            ScreenInput::Touch {
+                action,
+                x: x.parse().ok()?,
+                y: y.parse().ok()?,
+            }
+        }
+        "scroll" => {
+            let n = nums();
+            let &[x, y, dx, dy] = n.as_slice() else {
+                return None;
+            };
+            ScreenInput::ScrollAt { x, y, dx, dy }
+        }
         "move" => {
             let n = nums();
             ScreenInput::Pointer {
@@ -632,6 +754,24 @@ fn parse_input(line: &str) -> Option<ScreenInput> {
         }
         _ => return None,
     })
+}
+
+/// A viewer's `paste` text: `\n` is a line break and `\\` a backslash.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
 }
 
 /// What this desktop does for a swipe made on another PC's viewer.
@@ -799,20 +939,31 @@ impl ScreenHost for LinuxScreen {
         self.control(from, input);
     }
 
-    fn started(&self, from: &PeerInfo, width: u32, height: u32) {
-        info!(device = %from.id, width, height, "the phone started sharing its screen");
+    fn started(&self, from: &PeerInfo, screen: ScreenStarted) {
+        let ScreenStarted {
+            width,
+            height,
+            live,
+        } = screen;
+        info!(device = %from.id, width, height, live, "the device started sharing its screen");
         let mut size = width.to_be_bytes().to_vec();
         size.extend_from_slice(&height.to_be_bytes());
-        self.to_viewer(from.id, message(STARTED, &size), false);
+        size.push(u8::from(live));
+        self.to_viewer(from.id, message(STARTED, &size), Kind::Needed);
     }
 
     fn frame(&self, from: &PeerInfo, frame: ScreenFrame) {
         let mut payload = Vec::with_capacity(1 + frame.data.len());
         payload.push(u8::from(frame.key || frame.config));
         payload.extend_from_slice(&frame.data);
-        // Codec setup and key frames must get through; ordinary frames may be dropped.
-        let droppable = !(frame.key || frame.config);
-        self.to_viewer(from.id, message(FRAME, &payload), droppable);
+        let kind = if frame.config {
+            Kind::Needed
+        } else if frame.key {
+            Kind::KeyFrame
+        } else {
+            Kind::Frame
+        };
+        self.to_viewer(from.id, message(FRAME, &payload), kind);
     }
 
     fn audio(&self, from: &PeerInfo, audio: ScreenAudio) {
@@ -820,18 +971,22 @@ impl ScreenHost for LinuxScreen {
         payload.extend_from_slice(&audio.rate.to_be_bytes());
         payload.push(audio.channels);
         payload.extend_from_slice(&audio.data);
-        self.to_viewer(from.id, message(AUDIO, &payload), true);
+        self.to_viewer(from.id, message(AUDIO, &payload), Kind::Sound);
     }
 
     fn stopped(&self, from: &PeerInfo, reason: &str) {
         if self.lock().contains_key(&from.id) {
             warn!(device = %from.id, reason, "the phone stopped sharing its screen");
-            self.to_viewer(from.id, message(STOPPED, reason.as_bytes()), false);
+            self.to_viewer(from.id, message(STOPPED, reason.as_bytes()), Kind::Needed);
         }
     }
 
     fn disconnected(&self, peer: DeviceId) {
-        self.to_viewer(peer, message(STOPPED, b"the phone disconnected"), false);
+        self.to_viewer(
+            peer,
+            message(STOPPED, b"the device disconnected"),
+            Kind::Needed,
+        );
         if let Some(cast) = self.casts().get_mut(&peer) {
             let _ = writeln!(cast.stdin, "stop");
         }
@@ -865,6 +1020,31 @@ mod tests {
             parse_input("text héllo wörld"),
             Some(ScreenInput::Text {
                 text: "héllo wörld".into()
+            })
+        );
+        assert_eq!(
+            parse_input(r"paste one\ntwo \\n"),
+            Some(ScreenInput::Text {
+                text: "one\ntwo \\n".into()
+            })
+        );
+        assert_eq!(
+            parse_input("touch move 0.25 1"),
+            Some(ScreenInput::Touch {
+                action: TouchAction::Move,
+                x: 0.25,
+                y: 1.0
+            })
+        );
+        assert_eq!(parse_input("touch poke 0.25 1"), None);
+        assert_eq!(parse_input("touch up 0.25"), None);
+        assert_eq!(
+            parse_input("scroll 0.5 0.25 0 -1.5"),
+            Some(ScreenInput::ScrollAt {
+                x: 0.5,
+                y: 0.25,
+                dx: 0.0,
+                dy: -1.5
             })
         );
         // A typed space is the text " ".

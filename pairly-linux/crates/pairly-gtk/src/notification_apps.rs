@@ -116,7 +116,7 @@ fn row(
             async move { daemon.set_notification_app_send(&name, send).await },
             move |result| {
                 if let Err(e) = result {
-                    toasts.add_toast(adw::Toast::new(&e));
+                    toasts.add_toast(crate::toast(&e));
                 }
             },
         );

@@ -235,7 +235,7 @@ pub fn open(
         move |row| {
             let name = row.text().trim().to_owned();
             if name.is_empty() || name.chars().count() > 64 {
-                dialog.add_toast(adw::Toast::new("Use 1 to 64 characters"));
+                dialog.add_toast(crate::toast("Use 1 to 64 characters"));
                 return;
             }
             let Some(daemon) = daemon.clone() else { return };
@@ -247,7 +247,7 @@ pub fn open(
                     Ok(Err(e)) => format!("Couldn't rename: {}", describe(&e)),
                     Err(e) => format!("Couldn't rename: {e}"),
                 };
-                dialog.add_toast(adw::Toast::new(&text));
+                dialog.add_toast(crate::toast(&text));
             });
         }
     });
@@ -372,6 +372,7 @@ fn file_sharing_group(
         .sensitive(false)
         .build();
     let folder_row = adw::ActionRow::builder()
+        .use_markup(false)
         .title("Folder")
         .subtitle_selectable(true)
         .sensitive(false)
@@ -420,7 +421,7 @@ fn file_sharing_group(
                     Ok(Err(e)) => format!("Couldn't change file sharing: {}", describe(&e)),
                     Err(e) => format!("Couldn't change file sharing: {e}"),
                 };
-                dialog.add_toast(adw::Toast::new(&text));
+                dialog.add_toast(crate::toast(&text));
             });
         })
     };
@@ -521,7 +522,7 @@ fn relay_group(
                     Ok(Err(e)) => format!("Couldn't use that relay: {}", describe(&e)),
                     Err(e) => format!("Couldn't use that relay: {e}"),
                 };
-                dialog.add_toast(adw::Toast::new(&text));
+                dialog.add_toast(crate::toast(&text));
             });
         }
     });
@@ -543,6 +544,7 @@ fn updates_group(daemon: Option<DaemonProxy<'static>>) -> adw::PreferencesGroup 
         .sensitive(daemon.is_some())
         .build();
     let status = adw::ActionRow::builder()
+        .use_markup(false)
         .title("Pairly")
         .subtitle(format!("Version {VERSION}"))
         .build();

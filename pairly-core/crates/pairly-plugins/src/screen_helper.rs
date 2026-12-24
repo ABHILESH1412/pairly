@@ -10,16 +10,13 @@
 use std::time::Duration;
 
 use tokio::process::Command;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 const PACKAGES: [&str; 2] = [
     "io.github.abhilesh1412.pairly",
     "io.github.abhilesh1412.pairly.dev",
 ];
 const HELPER: &str = "dev.pairly.android.helper.Helper";
-/// Stops a helper already running (maybe an older one). Not `pkill -f`: that matches the shell
-/// running this very command (its command line names the helper too) and kills it first.
-const STOP_HELPER: &str = r#"for p in $(pidof app_process); do case "$(tr "\0" " " < /proc/$p/cmdline)" in *dev.pairly.android.helper.Helper*) kill $p;; esac; done;"#;
 /// Every adb call is quick; a stuck one (a phone asking to authorise) mustn't hold things up.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -44,6 +41,45 @@ fn ready_devices(list: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the APK's path is one Android makes: it goes into a shell script on the phone.
+fn plain_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-~=+".contains(&b))
+}
+
+/// The script that makes sure the installed Pairly's helper runs on the phone. It prints
+/// `running` (that one ran already: left alone, it may be in use), `started`, or `failed`.
+///
+/// - Another helper (from an older Pairly) is stopped first. Not with `pkill -f`: that matches
+///   the shell running this very script (its command line names the helper too).
+/// - Detached (`setsid`), so it keeps running after the cable comes out.
+/// - It's `started` once it listens (47188 is B854 in hex, 0A is LISTEN), so the phone finds
+///   it when it's asked to share right after.
+fn helper_script(package: &str, apk: &str, uids: &str) -> String {
+    format!(
+        r#"listening() {{ grep -q ":B854 [0-9A-F]*:0000 0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null; }}
+keep=
+for p in $(pidof app_process); do
+  case "$(tr "\0" " " < /proc/$p/cmdline)" in
+    *"{HELPER} --uid {uids} --apk {apk} "*) if listening; then keep=1; else kill $p; fi;;
+    *"{HELPER} "*) kill $p;;
+  esac
+done
+if [ -n "$keep" ]; then echo running; exit 0; fi
+sleep 0.3
+pm grant {package} android.permission.WRITE_SECURE_SETTINGS
+CLASSPATH={apk} setsid app_process / {HELPER} --uid {uids} --apk {apk} </dev/null >/dev/null 2>&1 &
+n=0
+while [ $n -lt 30 ]; do
+  if listening; then echo started; exit 0; fi
+  sleep 0.1; n=$((n+1))
+done
+echo failed"#
+    )
+}
+
 /// `package:<name> uid:<uid>[,<uid>…]` lines → Pairly's package and its uids, one per phone
 /// profile it's installed in (the release app first).
 fn pairly_uids(list: &str) -> Option<(&'static str, String)> {
@@ -58,15 +94,14 @@ fn pairly_uids(list: &str) -> Option<(&'static str, String)> {
     })
 }
 
-/// Start the helper on every plugged-in phone that has Pairly, replacing one already running
-/// there (it may be from an older Pairly). `command` makes an `adb` command. Returns how many
-/// started.
+/// Make sure the helper runs on every plugged-in phone that has Pairly. `command` makes an
+/// `adb` command. Returns how many phones have it running.
 pub async fn start_helpers(command: impl Fn() -> Command + Sync) -> usize {
     let command: &(dyn Fn() -> Command + Sync) = &command;
     let Some(list) = adb(command, &["devices"]).await else {
         return 0; // no adb
     };
-    let mut started = 0;
+    let mut ready = 0;
     for serial in ready_devices(&list) {
         let s = serial.as_str();
         let Some(packages) = adb(
@@ -100,21 +135,29 @@ pub async fn start_helpers(command: impl Fn() -> Command + Sync) -> usize {
         else {
             continue;
         };
-        // Detached (setsid), so it keeps running after the cable comes out.
-        let script = format!(
-            "pm grant {package} android.permission.WRITE_SECURE_SETTINGS; \
-             {STOP_HELPER} sleep 0.3; \
-             CLASSPATH={apk} setsid app_process / {HELPER} --uid {uids} </dev/null >/dev/null 2>&1 &"
-        );
-        if adb(command, &["-s", s, "shell", &script]).await.is_some() {
-            info!(
+        if !plain_path(apk) {
+            debug!(serial = s, apk, "unexpected APK path");
+            continue;
+        }
+        let script = helper_script(package, apk, &uids);
+        let said = adb(command, &["-s", s, "shell", &script]).await;
+        match said.as_deref().map(str::trim) {
+            Some("running") => ready += 1,
+            Some("started") => {
+                info!(
+                    serial = s,
+                    package, "started the screen helper on the phone"
+                );
+                ready += 1;
+            }
+            said => warn!(
                 serial = s,
-                package, "started the screen helper on the phone"
-            );
-            started += 1;
+                ?said,
+                "the screen helper didn't start on the phone"
+            ),
         }
     }
-    started
+    ready
 }
 
 #[cfg(test)]
@@ -139,5 +182,20 @@ mod tests {
             None
         );
         assert_eq!(pairly_uids(""), None);
+    }
+    #[test]
+    fn only_androids_own_paths_go_into_the_script() {
+        let apk = "/data/app/~~Hz_a-1==/io.github.abhilesh1412.pairly-Q2w==/base.apk";
+        assert!(plain_path(apk));
+        for bad in [
+            "/data/a b/base.apk",
+            "/x;reboot;/base.apk",
+            "x/base.apk",
+            "/$(id)/base.apk",
+        ] {
+            assert!(!plain_path(bad), "{bad}");
+        }
+        let script = helper_script("io.github.abhilesh1412.pairly", apk, "10482");
+        assert!(script.contains(&format!("--uid 10482 --apk {apk} </dev/null")));
     }
 }

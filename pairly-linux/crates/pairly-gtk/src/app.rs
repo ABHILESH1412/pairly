@@ -269,7 +269,7 @@ impl App {
     }
 
     fn toast(widgets: &Widgets, text: &str) {
-        widgets.toasts.add_toast(adw::Toast::new(text));
+        widgets.toasts.add_toast(crate::toast(text));
     }
 }
 
@@ -1197,7 +1197,8 @@ impl App {
                 };
                 w.status_page.set_icon_name(Some(icon));
                 w.status_page.set_title(title);
-                w.status_page.set_description(Some(&body));
+                w.status_page
+                    .set_description(Some(&gtk::glib::markup_escape_text(&body)));
                 w.retry.set_visible(show_button);
                 w.turn_on.set_visible(matches!(status, Status::Off));
                 w.content.set_visible_child_name("status");
@@ -1387,7 +1388,7 @@ fn transfer_subtitle(t: &Transfer) -> String {
 fn transfer_toast(w: &Widgets, window: &adw::ApplicationWindow, t: &Transfer) {
     let toast = match (t.state.as_str(), t.incoming) {
         ("done", true) => {
-            let toast = adw::Toast::new(&format!("Received {}", t.name));
+            let toast = crate::toast(&format!("Received {}", t.name));
             if !t.path.is_empty() {
                 toast.set_button_label(Some("Open"));
                 let (window, path) = (window.clone(), t.path.clone());
@@ -1401,9 +1402,9 @@ fn transfer_toast(w: &Widgets, window: &adw::ApplicationWindow, t: &Transfer) {
             }
             toast
         }
-        ("done", false) => adw::Toast::new(&format!("Sent {} to {}", t.name, t.device_name)),
-        ("failed", _) => adw::Toast::new(&format!("{} failed: {}", t.name, t.error)),
-        _ => adw::Toast::new(&format!("{} was cancelled", t.name)),
+        ("done", false) => crate::toast(&format!("Sent {} to {}", t.name, t.device_name)),
+        ("failed", _) => crate::toast(&format!("{} failed: {}", t.name, t.error)),
+        _ => crate::toast(&format!("{} was cancelled", t.name)),
     };
     w.toasts.add_toast(toast);
 }
@@ -1429,6 +1430,7 @@ fn device_page(
     if d.paired && d.paused {
         let group = adw::PreferencesGroup::new();
         let row = adw::ActionRow::builder()
+            .use_markup(false)
             .title("Paused")
             .subtitle(format!(
                 "{} can't reach this PC and this PC can't reach it: no notifications, files, \
@@ -2110,6 +2112,7 @@ fn now_playing(device: &str, p: &Player, sender: &ComponentSender<App>) -> adw::
         (true, true) => String::new(),
     };
     let row = adw::ActionRow::builder()
+        .use_markup(false)
         .title(title)
         .subtitle(subtitle)
         .title_lines(1)
@@ -2162,6 +2165,7 @@ fn now_playing(device: &str, p: &Player, sender: &ComponentSender<App>) -> adw::
 
 fn transfer_row(t: &Transfer, sender: &ComponentSender<App>) -> (adw::ActionRow, gtk::ProgressBar) {
     let row = adw::ActionRow::builder()
+        .use_markup(false)
         .title(&t.name)
         .subtitle(transfer_subtitle(t))
         .title_lines(1)

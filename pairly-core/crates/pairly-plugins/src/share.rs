@@ -195,11 +195,17 @@ pub fn is_web_url(text: &str) -> bool {
 /// Make a peer-supplied name safe to create in a downloads folder.
 pub fn safe_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !is_bidi_control(*c))
+        // Windows reads "C:x.exe" as a place on drive C and "a.txt:x" as a hidden stream, and
+        // refuses the rest.
+        .map(|c| if r#":*?"<>|"#.contains(c) { '_' } else { c })
+        .collect();
     // No hidden files, however the dots and spaces are mixed (". .x").
     let cleaned = cleaned
         .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
-        .trim_end();
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     let mut out = String::new();
     for c in cleaned.chars() {
         if out.len() + c.len_utf8() > MAX_NAME_BYTES {
@@ -207,7 +213,30 @@ pub fn safe_file_name(name: &str) -> String {
         }
         out.push(c);
     }
-    if out.is_empty() { "file".into() } else { out }
+    // Devices, not files, on Windows, whatever the extension: "con.txt".
+    let stem = out.split('.').next().unwrap_or_default().trim_end();
+    let numbered = |prefix: &str| {
+        stem.get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            && matches!(stem.as_bytes().get(3..), Some([b'0'..=b'9']))
+    };
+    let device = ["con", "prn", "aux", "nul"]
+        .iter()
+        .any(|d| stem.eq_ignore_ascii_case(d))
+        || numbered("com")
+        || numbered("lpt");
+    if out.is_empty() {
+        "file".into()
+    } else if device {
+        format!("_{out}")
+    } else {
+        out
+    }
+}
+
+/// Characters that turn text around: with them "exe.jpg" can be shown for "gpj.exe".
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 // --- Plugin ---
@@ -903,6 +932,13 @@ mod tests {
         assert_eq!(safe_file_name(".."), "file");
         assert_eq!(safe_file_name(". .x"), "x");
         assert_eq!(safe_file_name(""), "file");
+        assert_eq!(safe_file_name("C:evil.exe"), "C_evil.exe");
+        assert_eq!(safe_file_name("notes.txt:hidden"), "notes.txt_hidden");
+        assert_eq!(safe_file_name("photo\u{202e}gpj.exe"), "photogpj.exe");
+        assert_eq!(safe_file_name("con.txt"), "_con.txt");
+        assert_eq!(safe_file_name("COM1"), "_COM1");
+        assert_eq!(safe_file_name("command.txt"), "command.txt");
+        assert_eq!(safe_file_name("a. ."), "a");
         assert!(safe_file_name(&"é".repeat(300)).len() <= MAX_NAME_BYTES);
     }
 

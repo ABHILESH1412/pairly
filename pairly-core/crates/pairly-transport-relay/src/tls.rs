@@ -37,6 +37,9 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// Enough for 16 Mbit/s over a half-second round trip.
+const SEND_WINDOW: u64 = 1024 * 1024;
+
 fn transport(server: bool, max_streams: u32) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.max_idle_timeout(IDLE_TIMEOUT.try_into().ok());
@@ -45,6 +48,11 @@ fn transport(server: bool, max_streams: u32) -> Arc<quinn::TransportConfig> {
     }
     t.max_concurrent_bidi_streams(max_streams.into());
     t.max_concurrent_uni_streams(0u32.into());
+    // Per connection, sent but not acknowledged (or not even sent yet). The default 10 MB lets
+    // a live stream fall many seconds behind before its sender notices.
+    if !server {
+        t.send_window(SEND_WINDOW);
+    }
     Arc::new(t)
 }
 

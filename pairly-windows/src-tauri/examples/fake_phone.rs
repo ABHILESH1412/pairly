@@ -434,7 +434,8 @@ impl ScreenHost for Phone {
         say(format!("SCREEN INPUT from {}: {input:?}", from.name));
     }
     // Watching the PC's screen.
-    fn started(&self, from: &PeerInfo, width: u32, height: u32) {
+    fn started(&self, from: &PeerInfo, screen: pairly_plugins::screen::ScreenStarted) {
+        let (width, height) = (screen.width, screen.height);
         say(format!("{} screen started: {width}x{height}", from.name));
     }
     fn frame(&self, _from: &PeerInfo, frame: ScreenFrame) {
@@ -444,10 +445,18 @@ impl ScreenHost for Phone {
         if let Some(dir) = std::env::var_os("FAKE_PHONE_SAVE_SCREEN") {
             use std::io::Write;
             let path = std::path::Path::new(&dir);
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path.join("pc-screen.h264")) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path.join("pc-screen.h264"))
+            {
                 let _ = f.write_all(&frame.data);
             }
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path.join("pc-screen.txt")) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path.join("pc-screen.txt"))
+            {
                 let _ = writeln!(f, "{} {} {}", now_ms(), frame.data.len(), frame.key);
             }
         }
@@ -475,7 +484,12 @@ fn stream_test_picture(screen: &ScreenPlugin, peer: DeviceId, sharing: &AtomicBo
         say("no encoder");
         return;
     };
-    if let Err(e) = screen.started(peer, w as u32, h as u32) {
+    let size = pairly_plugins::screen::ScreenStarted {
+        width: w as u32,
+        height: h as u32,
+        live: true,
+    };
+    if let Err(e) = screen.started(peer, size) {
         say(format!("can't start: {e}"));
         return;
     }

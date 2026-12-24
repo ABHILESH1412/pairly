@@ -2,6 +2,8 @@ package dev.pairly.android.helper
 
 import android.annotation.SuppressLint
 import android.content.AttributionSource
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Rect
@@ -18,6 +20,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Base64
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.KeyCharacterMap
@@ -30,6 +33,9 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.Signature
 import java.util.concurrent.Executors
 import kotlin.math.hypot
 import kotlin.system.exitProcess
@@ -37,14 +43,16 @@ import kotlin.system.exitProcess
 /**
  * The screen helper. It runs as Android's "shell" user, started over adb like scrcpy's server:
  *
- *     CLASSPATH=<Pairly's APK> app_process / dev.pairly.android.helper.Helper --uid <Pairly's uids>
+ *     CLASSPATH=<Pairly's APK> app_process / dev.pairly.android.helper.Helper --uid <Pairly's uids> --apk <Pairly's APK>
  *
- * (one uid per phone profile Pairly is installed in, comma-separated)
+ * (one uid per phone profile Pairly is installed in, comma-separated; the APK's path only tells
+ * whoever starts helpers whether the running one is from the installed Pairly)
  *
  * As the shell user it may record the screen without the "Start recording?" prompt and inject
  * real touches and keys (no accessibility service). It keeps running until the phone restarts
  * and serves only the Pairly app: it listens on 127.0.0.1 and closes any connection another
- * app opened (each connection's owner is in /proc/net/tcp).
+ * app opened (each connection's owner is in /proc/net/tcp). It proves to the app in turn that it
+ * is the shell user's (see [HelperProtocol.KEY_SETTING]).
  *
  * Runs outside any app: no Context, only system calls (some hidden, reached by reflection).
  */
@@ -72,23 +80,41 @@ object Helper {
             System.err.println("$TAG: not starting, port taken (already running?): $e")
             return
         }
+        val key = KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
+        publish(key)
         println("$TAG: serving uids $uids on ${HelperProtocol.PORT}")
         var current: Session? = null
         while (true) {
             val socket = runCatching { server.accept() }.getOrNull() ?: continue
-            if (ownerUid(socket) !in uids) {
+            val owners = ownerUids(socket)
+            if (owners.isEmpty() || !uids.containsAll(owners)) {
                 runCatching { socket.close() }
                 continue
             }
             // One app session at a time: a new connection replaces the old one.
             current?.close()
-            current = Session(socket).also { s -> Thread({ s.run() }, "pairly-session").start() }
+            current = Session(socket, key).also { s -> Thread({ s.run() }, "pairly-session").start() }
         }
     }
 
-    /** The uid of the app that opened `socket` (its end of the connection in /proc/net/tcp). */
-    private fun ownerUid(socket: Socket): Int? {
+    /** Let the app check that this is the real helper (see [HelperProtocol.KEY_SETTING]). */
+    private fun publish(key: KeyPair) {
+        val public = Base64.encodeToString(key.public.encoded, Base64.NO_WRAP)
+        val done = runCatching {
+            ProcessBuilder("settings", "put", "global", HelperProtocol.KEY_SETTING, public).start().waitFor() == 0
+        }
+        if (done.getOrDefault(false) != true) System.err.println("$TAG: couldn't publish the helper's key: $done")
+    }
+
+    /**
+     * The uids of every connection to the helper from `socket`'s port (its other end, in
+     * /proc/net/tcp). All of them, not the first: another app can use the same port from
+     * another loopback address (127.0.0.2), and mustn't pass for Pairly while Pairly's
+     * connected.
+     */
+    private fun ownerUids(socket: Socket): Set<Int> {
         val theirPort = socket.port
+        val uids = mutableSetOf<Int>()
         for (table in listOf("/proc/net/tcp6", "/proc/net/tcp")) {
             val lines = runCatching { File(table).readLines() }.getOrNull() ?: continue
             for (line in lines.drop(1)) {
@@ -96,15 +122,15 @@ object Helper {
                 if (f.size < 8) continue
                 val local = f[1].substringAfterLast(':').toIntOrNull(16)
                 val remote = f[2].substringAfterLast(':').toIntOrNull(16)
-                if (local == theirPort && remote == HelperProtocol.PORT) return f[7].toIntOrNull()
+                if (local == theirPort && remote == HelperProtocol.PORT) uids += f[7].toIntOrNull() ?: -1
             }
         }
-        return null
+        return uids
     }
 }
 
 /** One connection from the app: commands in, video out. */
-private class Session(socket: Socket) {
+private class Session(socket: Socket, private val key: KeyPair) {
     private val wire = HelperProtocol.Wire(socket)
     private var recorder: Recorder? = null
     private var sound: Sound? = null
@@ -117,8 +143,11 @@ private class Session(socket: Socket) {
                 val (kind, body) = wire.read() ?: break
                 val b = ByteBuffer.wrap(body)
                 when (kind) {
+                    HelperProtocol.PROVE -> wire.send(HelperProtocol.PROOF, prove(body))
                     HelperProtocol.START -> {
                         stopRecording()
+                        // A phone asleep would only show black.
+                        input.execute { Input.wake() }
                         recorder = Recorder(wire, b.int, b.int, b.int).also { it.start() }
                         sound = Sound(wire).also { it.start() }
                     }
@@ -135,8 +164,19 @@ private class Session(socket: Socket) {
                         val points = List(b.short.toInt()) { b.float to b.float }
                         if (points.size >= 2) input.execute { Input.stroke(points, duration) }
                     }
-                    HelperProtocol.KEY -> { val code = b.int; input.execute { Input.key(code) } }
+                    HelperProtocol.KEY -> { val code = b.int; val meta = b.int; input.execute { Input.key(code, meta) } }
                     HelperProtocol.TEXT -> { val text = String(body, Charsets.UTF_8); input.execute { Input.text(text) } }
+                    HelperProtocol.PASTE -> { val text = String(body, Charsets.UTF_8); input.execute { Input.paste(text) } }
+                    HelperProtocol.TOUCH -> {
+                        val action = b.get().toInt()
+                        val (x, y) = b.float to b.float
+                        input.execute { Input.finger(action, x, y) }
+                    }
+                    HelperProtocol.SCROLL -> {
+                        val (x, y) = b.float to b.float
+                        val (dx, dy) = b.float to b.float
+                        input.execute { Input.scroll(x, y, dx, dy) }
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -144,6 +184,13 @@ private class Session(socket: Socket) {
         } finally {
             close()
         }
+    }
+
+    private fun prove(random: ByteArray): ByteArray = Signature.getInstance(HelperProtocol.SIGNATURE).run {
+        initSign(key.private)
+        update(HelperProtocol.PROOF_CONTEXT)
+        update(random)
+        sign()
     }
 
     private fun stopRecording() {
@@ -155,7 +202,9 @@ private class Session(socket: Socket) {
 
     fun close() {
         stopRecording()
-        input.shutdownNow()
+        // Whatever the viewer still held down is let go.
+        runCatching { input.execute { Input.release() } }
+        input.shutdown()
         wire.close()
     }
 }
@@ -174,6 +223,8 @@ private object ShellContext {
         private set
 
     /** Make it, on the main thread (an ActivityThread makes a Handler for its looper). */
+    // The limits on hidden fields are for apps: this process, the shell's, isn't one.
+    @SuppressLint("SoonBlockedPrivateApi")
     fun init() {
         val current = runCatching {
             Class.forName("android.app.ActivityThread").getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }
@@ -196,6 +247,16 @@ private object ShellContext {
         override fun getPackageName() = PACKAGE
         override fun getOpPackageName() = PACKAGE
         override fun getApplicationContext(): Context = this
+
+        // The clipboard checks that the caller's package matches its uid: ours, not the base
+        // context's ("android").
+        override fun getSystemService(name: String): Any? = super.getSystemService(name)?.also { service ->
+            if (name == CLIPBOARD_SERVICE) {
+                runCatching {
+                    service.javaClass.getDeclaredField("mContext").apply { isAccessible = true }.set(service, this)
+                }
+            }
+        }
 
         @RequiresApi(Build.VERSION_CODES.S)
         override fun getAttributionSource(): AttributionSource =
@@ -349,6 +410,9 @@ private class Recorder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            // Each picture out as soon as it's in: this is for touching, not for watching later.
+            setInteger(MediaFormat.KEY_LATENCY, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
             // Repeat the last picture when nothing changes, so a still screen keeps flowing.
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
         }
@@ -393,7 +457,7 @@ private class Recorder(
                     encoder.releaseOutputBuffer(index, false)
                 }
                 val now = SystemClock.uptimeMillis()
-                if (now - checked > 500) {
+                if (now - checked > 200) {
                     checked = now
                     if (Screen.size() != dw to dh) break // rotated: start over at the new size
                 }
@@ -465,20 +529,100 @@ private object Input {
     private fun inject(event: InputEvent) {
         // 0: INJECT_INPUT_EVENT_MODE_ASYNC.
         runCatching { injectMethod.invoke(manager, event, 0) }
-            .onFailure { System.err.println("pairly-helper: input failed: $it") }
+            .onFailure { System.err.println("pairly-helper: input failed: ${it.cause ?: it}") }
     }
 
-    private fun touch(action: Int, down: Long, x: Float, y: Float) {
-        val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
-        event.source = InputDevice.SOURCE_TOUCHSCREEN
+    private fun motion(action: Int, down: Long, tool: Int, source: Int, coords: MotionEvent.PointerCoords) {
+        val pointer = MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = tool
+        }
+        val event = MotionEvent.obtain(
+            down, SystemClock.uptimeMillis(), action, 1, arrayOf(pointer), arrayOf(coords), 0, 0, 1f, 1f, 0, 0, source, 0,
+        )
         inject(event)
         event.recycle()
     }
 
+    private fun touch(action: Int, down: Long, px: Float, py: Float) {
+        val coords = MotionEvent.PointerCoords().apply {
+            x = px
+            y = py
+            pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
+            size = 1f
+        }
+        motion(action, down, MotionEvent.TOOL_TYPE_FINGER, InputDevice.SOURCE_TOUCHSCREEN, coords)
+    }
+
+    private fun pixels(x: Float, y: Float): Pair<Float, Float> {
+        val (w, h) = Screen.size()
+        return x * (w - 1) to y * (h - 1)
+    }
+
+    /** When the last input came, to wake a phone that fell asleep since. */
+    private var lastInput = 0L
+
+    fun wake() {
+        lastInput = SystemClock.uptimeMillis()
+        press(KeyEvent.KEYCODE_WAKEUP, 0)
+    }
+
+    private fun wakeIfIdle() {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastInput > IDLE_MS) wake() else lastInput = now
+    }
+
+    /** The viewer's finger, while it's down: when it went down, and where it is. */
+    private var finger: Triple<Long, Float, Float>? = null
+
+    /** One finger down, moving or up, as it happens. */
+    fun finger(action: Int, x: Float, y: Float) {
+        val (px, py) = pixels(x, y)
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                release()
+                wakeIfIdle()
+                val now = SystemClock.uptimeMillis()
+                finger = Triple(now, px, py)
+                touch(action, now, px, py)
+            }
+            MotionEvent.ACTION_MOVE -> finger?.let { (down) ->
+                lastInput = SystemClock.uptimeMillis()
+                finger = Triple(down, px, py)
+                touch(action, down, px, py)
+            }
+            MotionEvent.ACTION_UP -> finger?.let { (down) ->
+                finger = null
+                touch(action, down, px, py)
+            }
+            else -> release()
+        }
+    }
+
+    /** Take back a finger still down (the viewer went away mid-drag). */
+    fun release() {
+        finger?.let { (down, px, py) -> touch(MotionEvent.ACTION_CANCEL, down, px, py) }
+        finger = null
+    }
+
+    /** Mouse wheel steps (positive: right, down) with the pointer at `x`, `y`. */
+    fun scroll(x: Float, y: Float, dx: Float, dy: Float) {
+        wakeIfIdle()
+        val (px, py) = pixels(x, y)
+        val coords = MotionEvent.PointerCoords().apply {
+            this.x = px
+            this.y = py
+            setAxisValue(MotionEvent.AXIS_HSCROLL, dx)
+            setAxisValue(MotionEvent.AXIS_VSCROLL, -dy)
+        }
+        motion(MotionEvent.ACTION_SCROLL, SystemClock.uptimeMillis(), MotionEvent.TOOL_TYPE_MOUSE, InputDevice.SOURCE_MOUSE, coords)
+    }
+
     /** A finger down on the first point, through the rest over `durationMs`, then up. */
     fun stroke(fractions: List<Pair<Float, Float>>, durationMs: Long) {
-        val (w, h) = Screen.size()
-        val points = fractions.map { (x, y) -> x * (w - 1) to y * (h - 1) }
+        release()
+        wakeIfIdle()
+        val points = fractions.map { (x, y) -> pixels(x, y) }
         val down = SystemClock.uptimeMillis()
         touch(MotionEvent.ACTION_DOWN, down, points[0].first, points[0].second)
         val lengths = points.zipWithNext { a, b -> hypot(b.first - a.first, b.second - a.second) }
@@ -499,16 +643,42 @@ private object Input {
         touch(MotionEvent.ACTION_UP, down, last.first, last.second)
     }
 
-    fun key(code: Int) {
+    private fun press(code: Int, meta: Int) {
         val now = SystemClock.uptimeMillis()
         for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-            inject(KeyEvent(now, now, action, code, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
+            inject(KeyEvent(now, now, action, code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
         }
+    }
+
+    fun key(code: Int, meta: Int) {
+        wakeIfIdle()
+        press(code, meta)
     }
 
     /** Typed as key presses: letters, digits and the symbols on a keyboard. */
     fun text(text: String) {
+        wakeIfIdle()
         val events = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(text.toCharArray()) ?: return
         events.forEach { inject(it) }
     }
+
+    /** Through the clipboard (put back afterwards): what no key press can type. */
+    fun paste(text: String) {
+        wakeIfIdle()
+        val clipboard = ShellContext.context?.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val before = runCatching { clipboard?.primaryClip }.getOrNull()
+        val copied = runCatching { clipboard!!.setPrimaryClip(ClipData.newPlainText("Pairly", text)) }
+        if (copied.isFailure) {
+            System.err.println("pairly-helper: can't paste: ${copied.exceptionOrNull()}")
+            return
+        }
+        press(KeyEvent.KEYCODE_PASTE, 0)
+        // The app reads the clipboard when it gets to the key: not after something else is there.
+        Thread.sleep(PASTE_MS)
+        if (before != null) runCatching { clipboard!!.setPrimaryClip(before) }
+    }
+
+    /** Quiet for this long: the phone may have gone to sleep. */
+    private const val IDLE_MS = 5_000L
+    private const val PASTE_MS = 300L
 }

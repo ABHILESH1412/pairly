@@ -3,17 +3,22 @@
 //!
 //! pairlyd starts this when you ask to see a device's screen. It writes the stream on stdin as
 //! messages `[kind u8][length u32 BE][payload]`:
-//! - 1 started: `[width u32][height u32]`;
+//! - 1 started: `[width u32][height u32][live u8]` (live 1: a phone that takes touches as they
+//!   happen; again after the phone turns, or when a stopped sharing starts over);
 //! - 2 frame: `[flags u8][H.264 access unit]` (flag 1: key frame);
 //! - 3 stopped: the reason, UTF-8;
 //! - 4 sound: `[rate u32][channels u8][16-bit samples]`, played as it comes.
 //!
 //! What you do in the window goes back on stdout, one line each (positions are fractions of
-//! the video). A phone gets touches: `tap x y`, `long x y`, `swipe <ms> x1 y1 x2 y2 …`,
-//! `key back|home|recents|enter|backspace`, `text <text>`. A PC gets the mouse and keyboard:
+//! the video). A live phone gets the finger as it moves: `touch down|move|up|cancel x y`,
+//! `scroll x y dx dy` (in wheel steps) and shortcuts as `combo …`; others get finished gestures:
+//! `tap x y`, `long x y`, `swipe <ms> x1 y1 x2 y2 …`. Both get `key back|home|recents|enter|…`,
+//! `text <text>` and `paste <text>` (`\n` for a line break, `\\` for a backslash). A PC gets the
+//! mouse and keyboard:
 //! `move x y`, `button left|right|middle press|release x y`, `wheel dx dy`,
 //! `combo <ctrl+alt+shift+super or -> [key <name>|text <text>]` and, in Control mode,
-//! `gesture <fingers> left|right|up|down`. Then `stop`. Closing the window ends the stream.
+//! `gesture <fingers> left|right|up|down`. `start` asks to share again after it stopped, and
+//! `stop` ends it. Closing the window ends the stream.
 //!
 //! Control mode (another PC): this desktop's own shortcuts and touchpad gestures (Super+E,
 //! Alt+Tab, a 4-finger swipe…) go to the other PC too. It's on while the toggle is, or while
@@ -35,8 +40,15 @@ use relm4::{adw, gtk};
 const LONG_PRESS_MS: u128 = 500;
 /// Moving less than this (pixels) is still a tap.
 const TAP_SLOP: f64 = 8.0;
-/// Most points kept for one swipe.
+/// Most points kept for one swipe: twice as many are thinned to every other one.
 const MAX_POINTS: usize = 120;
+/// Touchpads scroll in pixels, wheels in steps: this many pixels are about one step.
+const PIXELS_PER_STEP: f64 = 20.0;
+/// The longest text in one message (bytes), and how much of the clipboard is pasted.
+const PASTE_PIECE: usize = 900;
+const PASTE_MAX: usize = 50_000;
+/// No picture this long after asking: say what might be wrong.
+const SLOW_START: std::time::Duration = std::time::Duration::from_secs(12);
 /// A touchpad swipe shorter than this (pixels) isn't a gesture.
 const SWIPE_DISTANCE: f64 = 80.0;
 
@@ -71,7 +83,8 @@ impl Control {
 }
 
 enum Msg {
-    Started(u32, u32),
+    /// Width, height, and whether the phone takes touches live.
+    Started(u32, u32, bool),
     Stopped(String),
 }
 
@@ -124,7 +137,7 @@ pub fn run(title: &str, pc: bool) {
     let waiting = if pc {
         "Waiting for the PC… it may ask which screen to share."
     } else {
-        "Waiting for the phone… accept “Start recording” on it."
+        "Connecting to the phone…"
     };
     let status = gtk::Label::builder()
         .label(waiting)
@@ -134,8 +147,21 @@ pub fn run(title: &str, pc: bool) {
         .margin_start(24)
         .margin_end(24)
         .build();
+    let again = gtk::Button::builder()
+        .label("Try Again")
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "suggested-action"])
+        .visible(false)
+        .build();
+    let message = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .valign(gtk::Align::Center)
+        .build();
+    message.append(&status);
+    message.append(&again);
     let stack = gtk::Stack::new();
-    stack.add_named(&status, Some("status"));
+    stack.add_named(&message, Some("status"));
     stack.add_named(&picture, Some("video"));
 
     let header = adw::HeaderBar::new();
@@ -204,7 +230,16 @@ pub fn run(title: &str, pc: bool) {
         view.add_top_bar(&banner);
     }
     view.set_content(Some(&stack));
-    let (width, height) = if pc { (1280, 800) } else { (420, 880) };
+    // As tall as a phone looks right, but within the monitor.
+    let tallest = gtk::gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_downcast::<gtk::gdk::Monitor>()
+        .map_or(880, |m| (m.geometry().height() - 100).clamp(480, 880));
+    let (width, height) = if pc {
+        (1280, 800.min(tallest))
+    } else {
+        (420, tallest)
+    };
     let window = adw::Window::builder()
         .title(format!(
             "{title} – {} Screen",
@@ -217,6 +252,7 @@ pub fn run(title: &str, pc: bool) {
 
     // The video's size, for mapping the pointer onto it.
     let video = Rc::new(Cell::new((0_u32, 0_u32)));
+    let live = Rc::new(Cell::new(false));
     if pc {
         let control = Rc::new(Control {
             on: Cell::new(false),
@@ -243,7 +279,7 @@ pub fn run(title: &str, pc: bool) {
         });
         connect_pc_input(&picture, &window, &video, &control);
     } else {
-        connect_input(&picture, &window, &video);
+        connect_input(&picture, &window, &video, &live);
     }
 
     let main_loop = gtk::glib::MainLoop::new(None, false);
@@ -263,38 +299,80 @@ pub fn run(title: &str, pc: bool) {
         let src = src.clone();
         move || read_stream(&src, &tx)
     });
+    // Which wait the "taking long" hint belongs to (0: not waiting).
+    let waiting_since = Rc::new(Cell::new(0_u32));
+    let hint_when_slow = {
+        let (waiting_since, status) = (waiting_since.clone(), status.clone());
+        move |wait: u32| {
+            waiting_since.set(wait);
+            let (waiting_since, status) = (waiting_since.clone(), status.clone());
+            gtk::glib::timeout_add_local_once(SLOW_START, move || {
+                if waiting_since.get() == wait {
+                    status.set_label(if pc {
+                        "Still waiting… the PC may be asking which screen to share."
+                    } else {
+                        "Still waiting… unlock the phone: it may be asking to share its screen."
+                    });
+                }
+            });
+        }
+    };
+    hint_when_slow(1);
+    again.connect_clicked({
+        let (status, hint_when_slow, window_title) =
+            (status.clone(), hint_when_slow.clone(), window_title.clone());
+        let waits = Cell::new(1_u32);
+        move |button| {
+            waits.set(waits.get() + 1);
+            button.set_visible(false);
+            status.set_label(waiting);
+            window_title.set_subtitle(if pc { "PC screen" } else { "Phone screen" });
+            hint_when_slow(waits.get());
+            emit("start");
+        }
+    });
+
     gtk::glib::spawn_future_local({
-        let (video, window) = (video.clone(), window.clone());
+        let (video, window, live) = (video.clone(), window.clone(), live.clone());
         async move {
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    Msg::Started(w, h) => {
-                        video.set((w, h));
+                    Msg::Started(w, h, takes_live) => {
+                        waiting_since.set(0);
+                        let (old_w, old_h) = video.replace((w, h));
+                        live.set(takes_live);
+                        // Shaped like the screen, at first and when it turns; otherwise the
+                        // window stays as big as it was made.
+                        let reshape = old_w == 0 || (old_w > old_h) != (w > h);
                         stack.set_visible_child_name("video");
                         window_title.set_subtitle(if pc {
                             "Use the mouse and keyboard to control it"
                         } else {
                             "Click, drag and scroll to control it"
                         });
-                        // Fit a window of the screen's shape.
+                        if !reshape {
+                            continue;
+                        }
                         if pc && w > 0 {
                             let height = i32::try_from(u64::from(h) * 1280 / u64::from(w))
                                 .unwrap_or(800)
                                 .min(900);
                             window.set_default_size(1280, height.max(300));
                         } else if h > 0 {
-                            let height = 880;
-                            let width =
-                                i32::try_from(u64::from(w) * 880 / u64::from(h)).unwrap_or(420);
-                            window.set_default_size(width.max(280), height);
+                            // Its long side stays the same, upright or on its side.
+                            let long = f64::from(tallest);
+                            let scale = long / f64::from(w.max(h));
+                            let width = (f64::from(w) * scale) as i32;
+                            let height = (f64::from(h) * scale) as i32;
+                            window.set_default_size(width.max(280), height.max(280));
                         }
                     }
                     Msg::Stopped(reason) => {
                         status.set_label(&format!("Screen sharing ended: {reason}"));
                         stack.set_visible_child_name("status");
                         window_title.set_subtitle("Stopped");
-                        // Keep showing why it ended until the window is closed.
-                        break;
+                        waiting_since.set(0);
+                        again.set_visible(true);
                     }
                 }
             }
@@ -327,7 +405,8 @@ fn read_stream(src: &gstreamer_app::AppSrc, tx: &relm4::Sender<Msg>) {
             1 if body.len() >= 8 => {
                 let w = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                 let h = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-                tx.send(Msg::Started(w, h)).ok();
+                let live = body.get(8) == Some(&1);
+                tx.send(Msg::Started(w, h, live)).ok();
             }
             2 if !body.is_empty() => {
                 let mut buffer = gstreamer::Buffer::from_mut_slice(body.split_off(1));
@@ -428,55 +507,24 @@ fn to_video(picture: &gtk::Picture, video: (u32, u32), x: f64, y: f64) -> Option
 /// it began in the picture.
 type Stroke = (Instant, Vec<(f64, f64)>, (f64, f64));
 
-/// Mouse and keyboard in the window become taps, swipes, keys and text on the phone.
-fn connect_input(picture: &gtk::Picture, window: &adw::Window, video: &Rc<Cell<(u32, u32)>>) {
-    let stroke: Rc<RefCell<Option<Stroke>>> = Rc::default();
+/// A scroll event in wheel steps (touchpads report pixels).
+fn wheel_steps(scroll: &gtk::EventControllerScroll, delta: f64) -> f64 {
+    if scroll.unit() == gtk::gdk::ScrollUnit::Surface {
+        delta / PIXELS_PER_STEP
+    } else {
+        delta
+    }
+}
 
-    let drag = gtk::GestureDrag::new();
-    drag.set_button(1);
-    drag.connect_drag_begin({
-        let (stroke, picture, video) = (stroke.clone(), picture.clone(), video.clone());
-        move |_, x, y| {
-            *stroke.borrow_mut() =
-                to_video(&picture, video.get(), x, y).map(|p| (Instant::now(), vec![p], (x, y)));
-        }
-    });
-    drag.connect_drag_update({
-        let (stroke, picture, video) = (stroke.clone(), picture.clone(), video.clone());
-        move |_, dx, dy| {
-            if let Some((_, points, start)) = stroke.borrow_mut().as_mut()
-                && points.len() < MAX_POINTS
-                && let Some(p) = to_video(&picture, video.get(), start.0 + dx, start.1 + dy)
-            {
-                points.push(p);
-            }
-        }
-    });
-    drag.connect_drag_end({
-        let stroke = stroke.clone();
-        move |_, dx, dy| {
-            let Some((started, points, _)) = stroke.borrow_mut().take() else {
-                return;
-            };
-            let held = started.elapsed().as_millis();
-            let first = points[0];
-            if dx.hypot(dy) < TAP_SLOP || points.len() < 2 {
-                let kind = if held >= LONG_PRESS_MS { "long" } else { "tap" };
-                emit(&format!("{kind} {:.4} {:.4}", first.0, first.1));
-            } else {
-                let path: Vec<String> = points
-                    .iter()
-                    .map(|(x, y)| format!("{x:.4} {y:.4}"))
-                    .collect();
-                emit(&format!(
-                    "swipe {} {}",
-                    held.clamp(50, 5000),
-                    path.join(" ")
-                ));
-            }
-        }
-    });
-    picture.add_controller(drag);
+/// Mouse and keyboard in the window, on the phone: the finger as it moves if the phone takes
+/// that (`live`), else finished taps and swipes; scrolling, keys, shortcuts and text.
+fn connect_input(
+    picture: &gtk::Picture,
+    window: &adw::Window,
+    video: &Rc<Cell<(u32, u32)>>,
+    live: &Rc<Cell<bool>>,
+) {
+    connect_finger(picture, video, live);
 
     // Right click: Back, as on many phones' mice.
     let right = gtk::GestureClick::new();
@@ -484,7 +532,7 @@ fn connect_input(picture: &gtk::Picture, window: &adw::Window, video: &Rc<Cell<(
     right.connect_released(|_, _, _, _| emit("key back"));
     picture.add_controller(right);
 
-    // The wheel scrolls: a short swipe from the pointer.
+    // Where the pointer is, for scrolling there.
     let pointer = Rc::new(Cell::new((0.5_f64, 0.5_f64)));
     let motion = gtk::EventControllerMotion::new();
     motion.connect_motion({
@@ -496,12 +544,31 @@ fn connect_input(picture: &gtk::Picture, window: &adw::Window, video: &Rc<Cell<(
         }
     });
     picture.add_controller(motion);
-    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-    scroll.connect_scroll(move |_, _, dy| {
-        let (x, y) = pointer.get();
-        let to = (y - dy * 0.12).clamp(0.02, 0.98);
-        emit(&format!("swipe 120 {x:.4} {y:.4} {x:.4} {to:.4}"));
-        gtk::glib::Propagation::Stop
+    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+    // Without live scrolling: steps gathered into one swipe at a time (each takes a moment to
+    // perform there, and they'd pile up).
+    let gathered = Rc::new(Cell::new(0.0_f64));
+    scroll.connect_scroll({
+        let live = live.clone();
+        move |scroll, dx, dy| {
+            let (dx, dy) = (wheel_steps(scroll, dx), wheel_steps(scroll, dy));
+            let (x, y) = pointer.get();
+            if live.get() {
+                emit(&format!("scroll {x:.4} {y:.4} {dx:.3} {dy:.3}"));
+                return gtk::glib::Propagation::Stop;
+            }
+            let waiting = gathered.get() != 0.0;
+            gathered.set(gathered.get() + dy);
+            if !waiting && dy != 0.0 {
+                let gathered = gathered.clone();
+                gtk::glib::timeout_add_local_once(SWIPE_EVERY, move || {
+                    if let Some(line) = scroll_swipe(x, y, gathered.take()) {
+                        emit(&line);
+                    }
+                });
+            }
+            gtk::glib::Propagation::Stop
+        }
     });
     picture.add_controller(scroll);
 
@@ -509,26 +576,211 @@ fn connect_input(picture: &gtk::Picture, window: &adw::Window, video: &Rc<Cell<(
     // so Space and Enter never press a button in the window.
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(|_, key, _, _| {
-        use gtk::gdk::Key;
-        let line = match key {
-            Key::Return | Key::KP_Enter => "key enter".to_owned(),
-            Key::BackSpace => "key backspace".to_owned(),
-            Key::Delete | Key::KP_Delete => "key delete".to_owned(),
-            Key::Left | Key::KP_Left => "key left".to_owned(),
-            Key::Right | Key::KP_Right => "key right".to_owned(),
-            Key::Up | Key::KP_Up => "key up".to_owned(),
-            Key::Down | Key::KP_Down => "key down".to_owned(),
-            Key::Escape => "key back".to_owned(),
-            _ => match key.to_unicode().filter(|c| !c.is_control()) {
-                Some(c) => format!("text {c}"),
-                None => return gtk::glib::Propagation::Proceed,
-            },
-        };
-        emit(&line);
-        gtk::glib::Propagation::Stop
+    keys.connect_key_pressed({
+        let (live, picture) = (live.clone(), picture.clone());
+        move |_, key, _, state| {
+            if is_paste(key, state) {
+                paste(&picture.clipboard());
+                return gtk::glib::Propagation::Stop;
+            }
+            match phone_key_line(key, state, live.get()) {
+                Some(line) => {
+                    emit(&line);
+                    gtk::glib::Propagation::Stop
+                }
+                None => gtk::glib::Propagation::Proceed,
+            }
+        }
     });
     window.add_controller(keys);
+}
+
+/// How often gathered scrolling becomes a swipe, for phones that don't take it live.
+const SWIPE_EVERY: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Scrolling by `steps` as a short swipe from the pointer.
+fn scroll_swipe(x: f64, y: f64, steps: f64) -> Option<String> {
+    let to = (y - steps.clamp(-4.0, 4.0) * 0.12).clamp(0.02, 0.98);
+    ((to - y).abs() > 0.005).then(|| format!("swipe 120 {x:.4} {y:.4} {x:.4} {to:.4}"))
+}
+
+/// The left button as a finger.
+fn connect_finger(picture: &gtk::Picture, video: &Rc<Cell<(u32, u32)>>, live: &Rc<Cell<bool>>) {
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(1);
+    // Live: where the finger is, while it's down.
+    let finger: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
+    // Not live: the whole stroke, sent when it ends.
+    let stroke: Rc<RefCell<Option<Stroke>>> = Rc::default();
+
+    drag.connect_drag_begin({
+        let (stroke, finger, picture) = (stroke.clone(), finger.clone(), picture.clone());
+        let (video, live) = (video.clone(), live.clone());
+        move |_, x, y| {
+            let at = to_video(&picture, video.get(), x, y);
+            if live.get() {
+                finger.set(at);
+                if let Some((fx, fy)) = at {
+                    emit(&format!("touch down {fx:.4} {fy:.4}"));
+                }
+            } else {
+                *stroke.borrow_mut() = at.map(|p| (Instant::now(), vec![p], (x, y)));
+            }
+        }
+    });
+    drag.connect_drag_update({
+        let (stroke, finger) = (stroke.clone(), finger.clone());
+        let (picture, video) = (picture.clone(), video.clone());
+        move |gesture, dx, dy| {
+            let Some((x, y)) = gesture.start_point() else {
+                return;
+            };
+            // Past the edge stays on the edge: that's how the phone's own edge swipes end.
+            let Some((fx, fy)) = video_point(&picture, video.get(), x + dx, y + dy)
+                .map(|(fx, fy)| (fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0)))
+            else {
+                return;
+            };
+            if finger.get().is_some_and(|at| at != (fx, fy)) {
+                finger.set(Some((fx, fy)));
+                emit(&format!("touch move {fx:.4} {fy:.4}"));
+            }
+            if let Some((_, points, _)) = stroke.borrow_mut().as_mut() {
+                points.push((fx, fy));
+                if points.len() >= 2 * MAX_POINTS {
+                    thin(points);
+                }
+            }
+        }
+    });
+    // The desktop took the pointer away (a drag began, another window came up): not a touch
+    // after all. GTK ends the gesture right after this.
+    drag.connect_cancel({
+        let (stroke, finger) = (stroke.clone(), finger.clone());
+        move |_, _| {
+            if let Some((x, y)) = finger.take() {
+                emit(&format!("touch cancel {x:.4} {y:.4}"));
+            }
+            stroke.borrow_mut().take();
+        }
+    });
+    drag.connect_drag_end(move |_, dx, dy| {
+        if let Some((x, y)) = finger.take() {
+            emit(&format!("touch up {x:.4} {y:.4}"));
+        }
+        let Some((started, mut points, _)) = stroke.borrow_mut().take() else {
+            return;
+        };
+        let held = started.elapsed().as_millis();
+        let first = points[0];
+        if dx.hypot(dy) < TAP_SLOP || points.len() < 2 {
+            let kind = if held >= LONG_PRESS_MS { "long" } else { "tap" };
+            emit(&format!("{kind} {:.4} {:.4}", first.0, first.1));
+        } else {
+            if points.len() > MAX_POINTS {
+                thin(&mut points);
+            }
+            let path: Vec<String> = points
+                .iter()
+                .map(|(x, y)| format!("{x:.4} {y:.4}"))
+                .collect();
+            emit(&format!(
+                "swipe {} {}",
+                held.clamp(50, 5000),
+                path.join(" ")
+            ));
+        }
+    });
+    picture.add_controller(drag);
+}
+
+/// Every other point of a stroke, its last one kept.
+fn thin(points: &mut Vec<(f64, f64)>) {
+    let last = points.len().saturating_sub(1);
+    let mut i = 0;
+    points.retain(|_| {
+        let keep = i % 2 == 0 || i == last;
+        i += 1;
+        keep
+    });
+}
+
+/// What a key press sends to a phone. Shortcuts and the keys a phone's own buttons don't have
+/// (Tab, Home, F5…) only to one that takes them (`live`).
+fn phone_key_line(key: gtk::gdk::Key, state: gtk::gdk::ModifierType, live: bool) -> Option<String> {
+    use gtk::gdk::{Key, ModifierType as M};
+    let shortcut = state.intersects(M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK);
+    let plain = !shortcut && !state.contains(M::SHIFT_MASK);
+    if plain || !live {
+        let name = match key {
+            Key::Return | Key::KP_Enter => Some("enter"),
+            Key::BackSpace => Some("backspace"),
+            Key::Delete | Key::KP_Delete => Some("delete"),
+            Key::Left | Key::KP_Left => Some("left"),
+            Key::Right | Key::KP_Right => Some("right"),
+            Key::Up | Key::KP_Up => Some("up"),
+            Key::Down | Key::KP_Down => Some("down"),
+            _ => None,
+        };
+        if let Some(name) = name {
+            return Some(format!("key {name}"));
+        }
+    }
+    if key == Key::Escape {
+        return Some("key back".to_owned());
+    }
+    if let Some(name) = special_name(key).filter(|n| shortcut || n != "space") {
+        return live.then(|| format!("combo {} key {name}", modifiers_word(state)));
+    }
+    let c = key.to_unicode().filter(|c| !c.is_control())?;
+    if !shortcut {
+        return Some(format!("text {c}"));
+    }
+    live.then(|| format!("combo {} text {}", modifiers_word(state), c.to_lowercase()))
+}
+
+/// Ctrl+V or Shift+Insert: this PC's clipboard, typed into the phone (its own may differ).
+fn is_paste(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::{Key, ModifierType as M};
+    (matches!(key, Key::v | Key::V) && state.contains(M::CONTROL_MASK))
+        || (matches!(key, Key::Insert | Key::KP_Insert) && state.contains(M::SHIFT_MASK))
+}
+
+fn paste(clipboard: &gtk::gdk::Clipboard) {
+    clipboard.read_text_async(None::<&gtk::gio::Cancellable>, |text| {
+        if let Ok(Some(text)) = text {
+            for piece in paste_pieces(&text) {
+                emit(&format!("paste {piece}"));
+            }
+        }
+    });
+}
+
+/// The clipboard's text in messages small enough to send, line breaks and backslashes escaped.
+fn paste_pieces(text: &str) -> Vec<String> {
+    let text = text.replace("\r\n", "\n");
+    let mut pieces = Vec::new();
+    let (mut piece, mut size, mut total) = (String::new(), 0, 0);
+    for c in text.chars().map(|c| if c == '\r' { '\n' } else { c }) {
+        if total + c.len_utf8() > PASTE_MAX {
+            break;
+        }
+        if size + c.len_utf8() > PASTE_PIECE {
+            pieces.push(std::mem::take(&mut piece));
+            size = 0;
+        }
+        match c {
+            '\n' => piece.push_str("\\n"),
+            '\\' => piece.push_str("\\\\"),
+            c => piece.push(c),
+        }
+        size += c.len_utf8();
+        total += c.len_utf8();
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    pieces
 }
 
 /// The mouse button a GTK button number is, by name.
@@ -695,7 +947,8 @@ fn connect_pc_input(
     });
 
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
-    scroll.connect_scroll(|_, dx, dy| {
+    scroll.connect_scroll(|scroll, dx, dy| {
+        let (dx, dy) = (wheel_steps(scroll, dx), wheel_steps(scroll, dy));
         emit(&format!("wheel {dx:.3} {dy:.3}"));
         gtk::glib::Propagation::Stop
     });
@@ -872,6 +1125,58 @@ mod tests {
         assert!(!c.released(Key::Control_L));
         c.pressed(Key::Alt_R);
         assert!(!c.released(Key::Alt_R));
+    }
+
+    #[test]
+    fn phone_keys_and_shortcuts() {
+        use gtk::gdk::ModifierType as M;
+        let line = |key, state, live| phone_key_line(key, state, live);
+        let none = M::empty();
+        assert_eq!(line(Key::a, none, false).as_deref(), Some("text a"));
+        assert_eq!(line(Key::space, none, true).as_deref(), Some("text  "));
+        assert_eq!(line(Key::A, M::SHIFT_MASK, true).as_deref(), Some("text A"));
+        assert_eq!(line(Key::Escape, none, true).as_deref(), Some("key back"));
+        assert_eq!(line(Key::Return, none, true).as_deref(), Some("key enter"));
+        // Ctrl+C mustn't type a "c" on a phone that can't take shortcuts.
+        assert_eq!(line(Key::c, M::CONTROL_MASK, false), None);
+        assert_eq!(
+            line(Key::c, M::CONTROL_MASK, true).as_deref(),
+            Some("combo ctrl text c")
+        );
+        assert_eq!(
+            line(Key::Left, M::SHIFT_MASK, true).as_deref(),
+            Some("combo shift key left")
+        );
+        assert_eq!(
+            line(Key::Tab, none, true).as_deref(),
+            Some("combo - key tab")
+        );
+        assert_eq!(line(Key::Tab, none, false), None);
+        assert_eq!(line(Key::Shift_L, none, true), None);
+        assert!(is_paste(Key::v, M::CONTROL_MASK) && !is_paste(Key::v, none));
+    }
+
+    #[test]
+    fn pasted_text_is_escaped_and_split() {
+        assert_eq!(paste_pieces("a\r\nb\\n"), ["a\\nb\\\\n"]);
+        assert!(paste_pieces("").is_empty());
+        let long = "é".repeat(1000);
+        let pieces = paste_pieces(&long);
+        assert!(pieces.iter().all(|p| p.len() <= PASTE_PIECE));
+        assert_eq!(pieces.concat(), long);
+    }
+
+    #[test]
+    fn long_strokes_are_thinned_not_cut() {
+        let mut points: Vec<(f64, f64)> = (0..240).map(|i| (f64::from(i), 0.0)).collect();
+        thin(&mut points);
+        assert_eq!(points.len(), 121);
+        assert_eq!(points.last(), Some(&(239.0, 0.0)));
+        assert_eq!(scroll_swipe(0.5, 0.5, 0.0), None);
+        assert_eq!(
+            scroll_swipe(0.5, 0.5, 1.0).as_deref(),
+            Some("swipe 120 0.5000 0.5000 0.5000 0.3800")
+        );
     }
 
     #[test]

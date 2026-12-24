@@ -247,8 +247,19 @@ class PairlyAccessibility : AccessibilityService() {
                         val y1 = (y0 + input.dy * h).coerceIn(1f, h - 1f)
                         stroke(listOf(x0 to y0, x1 to y1), SCROLL_MS)
                     }
+                    // Only sent while the screen helper takes them.
+                    is ScreenInputData.Touch, is ScreenInputData.ScrollAt, is ScreenInputData.Combo -> {}
                 }
             }.onFailure { Log.w(TAG, "screen input failed", it) }
+        }
+    }
+
+    /** Insert `text` in the focused text field; `otherwise` runs if there's none to be found. */
+    fun insertText(text: String, otherwise: () -> Unit) {
+        main.post {
+            val done = runCatching { focusedField()?.let { type(text); true } ?: false }.getOrDefault(false)
+            // Not on the main thread: it talks to the helper.
+            if (!done) kotlin.concurrent.thread(name = "pairly-paste") { otherwise() }
         }
     }
 

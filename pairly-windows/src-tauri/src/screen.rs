@@ -2,9 +2,10 @@
 //!
 //! **A phone's screen on this PC:** a window of its own (`screen.html`) asks the phone to share,
 //! receives the phone's H.264 video over a channel (messages `[kind u8][payload]`: 1 started
-//! `[width u32 BE][height u32 BE]`, 2 frame `[flags u8][access unit]` with flag 1 key frame and
+//! `[width u32 BE][height u32 BE][live u8]`, 2 frame `[flags u8][access unit]` with flag 1 key frame and
 //! 2 codec setup, 3 stopped `[reason]`) and decodes it in the page (WebCodecs, on the GPU).
-//! What you do in the window goes back to the phone as taps, swipes, keys and text. Closing the
+//! What you do in the window goes back to the phone: touches and scrolling as they happen if it
+//! takes them (live), else as finished taps and swipes; keys, shortcuts and text. Closing the
 //! window stops the phone's sharing.
 //!
 //! **Another PC's screen** works the same way, but what you do goes over as the mouse (moves,
@@ -29,7 +30,9 @@ use pairly_plugins::input::{
     ButtonAction, KeyInput, LaserAction, LaserPointer, Modifiers, MouseButton, PointerButton,
     SpecialKey,
 };
-use pairly_plugins::screen::{ScreenAction, ScreenAudio, ScreenFrame, ScreenInput, ScreenKey};
+use pairly_plugins::screen::{
+    ScreenAction, ScreenAudio, ScreenFrame, ScreenInput, ScreenKey, ScreenStarted, TouchAction,
+};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
@@ -236,9 +239,10 @@ impl Screens {
         Ok(plugin.input(peer, input)?)
     }
 
-    pub fn viewer_started(&self, peer: DeviceId, width: u32, height: u32) {
-        let mut payload = width.to_be_bytes().to_vec();
-        payload.extend_from_slice(&height.to_be_bytes());
+    pub fn viewer_started(&self, peer: DeviceId, screen: ScreenStarted) {
+        let mut payload = screen.width.to_be_bytes().to_vec();
+        payload.extend_from_slice(&screen.height.to_be_bytes());
+        payload.push(u8::from(screen.live));
         self.to_viewer(peer, message(STARTED, &payload));
     }
 
@@ -260,8 +264,11 @@ impl Screens {
         self.to_viewer(peer, InvokeResponseBody::Raw(out));
     }
 
+    /// The sharing ended. The window stays, and can ask again.
     pub fn viewer_stopped(&self, peer: DeviceId, reason: &str) {
-        if let Some(channel) = lock(&self.viewers).remove(&peer) {
+        // Taken out first: sending mustn't hold the lock.
+        let channel = lock(&self.viewers).remove(&peer);
+        if let Some(channel) = channel {
             let _ = channel.send(message(STOPPED, reason.as_bytes()));
         }
     }
@@ -287,42 +294,50 @@ impl Screens {
         let on_stop = Arc::new(AtomicBool::new(false));
         let internet = self.plugin().is_some_and(|p| p.over_internet(from.id));
         tracing::info!(device = %from.id, internet, "sharing this PC's screen");
-        let recording = capture::start(internet, Box::new({
-            let weak = weak.clone();
-            let peer = peer.clone();
-            move |event| {
-                let Some(b) = weak.upgrade() else {
-                    return false;
-                };
-                let Some(plugin) = b.screens.plugin() else {
-                    return false;
-                };
-                match event {
-                    capture::Event::Started { width, height } => {
-                        if let Err(e) = plugin.started(peer.id, width, height) {
-                            tracing::warn!(error = %e, "can't start sharing the screen");
-                            return false;
+        let recording = capture::start(
+            internet,
+            Box::new({
+                let weak = weak.clone();
+                let peer = peer.clone();
+                move |event| {
+                    let Some(b) = weak.upgrade() else {
+                        return false;
+                    };
+                    let Some(plugin) = b.screens.plugin() else {
+                        return false;
+                    };
+                    match event {
+                        capture::Event::Started { width, height } => {
+                            let screen = ScreenStarted {
+                                width,
+                                height,
+                                live: false,
+                            };
+                            if let Err(e) = plugin.started(peer.id, screen) {
+                                tracing::warn!(error = %e, "can't start sharing the screen");
+                                return false;
+                            }
+                            true
                         }
-                        true
-                    }
-                    // True asks the recorder for a key frame (the link fell behind).
-                    capture::Event::Frame { data, key } => {
-                        let frame = ScreenFrame {
-                            data,
-                            key,
-                            config: false,
-                        };
-                        plugin.frame(peer.id, &frame).unwrap_or(false)
-                    }
-                    capture::Event::Stopped(reason) => {
-                        if !on_stop.swap(true, Ordering::SeqCst) {
-                            b.screens.stop_cast(peer.id, Some(&reason));
+                        // True asks the recorder for a key frame (the link fell behind).
+                        capture::Event::Frame { data, key } => {
+                            let frame = ScreenFrame {
+                                data,
+                                key,
+                                config: false,
+                            };
+                            plugin.frame(peer.id, &frame).unwrap_or(false)
                         }
-                        false
+                        capture::Event::Stopped(reason) => {
+                            if !on_stop.swap(true, Ordering::SeqCst) {
+                                b.screens.stop_cast(peer.id, Some(&reason));
+                            }
+                            false
+                        }
                     }
                 }
-            }
-        }))
+            }),
+        )
         .map_err(|e| format!("can't record the screen: {e}"))?;
         let monitor = recording.monitor();
         let sound = crate::platform::loopback::start(Box::new({
@@ -493,6 +508,29 @@ impl Screens {
                 }
                 pc.move_to(at(x, y));
                 pc.button(PointerButton { button, action });
+            }
+            // A finger as it moves: the left button (this PC doesn't ask for these).
+            ScreenInput::Touch { action, x, y } => self.cast_input(
+                from,
+                match action {
+                    TouchAction::Move => ScreenInput::Pointer { x, y },
+                    TouchAction::Down => ScreenInput::Button {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                        action: ButtonAction::Press,
+                    },
+                    TouchAction::Up | TouchAction::Cancel => ScreenInput::Button {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                        action: ButtonAction::Release,
+                    },
+                },
+            ),
+            ScreenInput::ScrollAt { x, y, dx, dy } => {
+                pc.move_to(at(x, y));
+                self.cast_input(from, ScreenInput::Wheel { dx, dy });
             }
             ScreenInput::Wheel { dx, dy } => pc.pointer(pairly_plugins::input::PointerMotion {
                 dx: 0.0,

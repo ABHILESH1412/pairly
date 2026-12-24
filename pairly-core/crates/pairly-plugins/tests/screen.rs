@@ -10,6 +10,7 @@ use pairly_core::{DeviceType, NodeConfig, NodeEvent, PairlyNode, PeerInfo};
 use pairly_plugins::input::{ButtonAction, Modifiers, MouseButton, SpecialKey};
 use pairly_plugins::screen::{
     ScreenAction, ScreenAudio, ScreenFrame, ScreenHost, ScreenInput, ScreenKey, ScreenPlugin,
+    ScreenStarted, TouchAction,
 };
 use tokio::sync::mpsc;
 
@@ -18,7 +19,7 @@ enum Call {
     StartSharing,
     StopSharing,
     Input(ScreenInput),
-    Started(u32, u32),
+    Started(u32, u32, bool),
     Frame(usize, bool),
     Audio(u32, u8, usize),
     Stopped(String),
@@ -49,8 +50,8 @@ impl ScreenHost for Host {
     fn input(&self, _: &PeerInfo, input: ScreenInput) {
         self.call(Call::Input(input));
     }
-    fn started(&self, _: &PeerInfo, w: u32, h: u32) {
-        self.call(Call::Started(w, h));
+    fn started(&self, _: &PeerInfo, s: ScreenStarted) {
+        self.call(Call::Started(s.width, s.height, s.live));
     }
     fn frame(&self, _: &PeerInfo, f: ScreenFrame) {
         self.call(Call::Frame(f.data.len(), f.key));
@@ -128,8 +129,13 @@ async fn share_watch_control_and_stop() {
     pc.screen.request(phone_id, ScreenAction::Start).unwrap();
     assert_eq!(phone.next().await, Call::StartSharing);
 
-    phone.screen.started(pc_id, 720, 1600).unwrap();
-    assert_eq!(pc.next().await, Call::Started(720, 1600));
+    let size = ScreenStarted {
+        width: 720,
+        height: 1600,
+        live: true,
+    };
+    phone.screen.started(pc_id, size).unwrap();
+    assert_eq!(pc.next().await, Call::Started(720, 1600, true));
     let frame = |len, key, config| ScreenFrame {
         data: vec![7; len],
         key,
@@ -200,6 +206,46 @@ async fn share_watch_control_and_stop() {
         Call::Input(ScreenInput::Key {
             key: ScreenKey::Back
         })
+    );
+    // A finger as it moves, the wheel, a shortcut: in order.
+    let touch = |action, x| ScreenInput::Touch { action, x, y: 0.5 };
+    let live = [
+        touch(TouchAction::Down, 0.1),
+        touch(TouchAction::Move, 0.2),
+        touch(TouchAction::Move, 0.3),
+        touch(TouchAction::Up, 0.3),
+        ScreenInput::ScrollAt {
+            x: 0.5,
+            y: 0.5,
+            dx: 0.0,
+            dy: -1.5,
+        },
+        ScreenInput::Combo {
+            key: None,
+            text: Some("a".into()),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        },
+    ];
+    for input in &live {
+        pc.screen.input(phone_id, input.clone()).unwrap();
+    }
+    for input in live {
+        assert_eq!(phone.next().await, Call::Input(input));
+    }
+    pc.screen
+        .input(phone_id, touch(TouchAction::Move, 7.0))
+        .unwrap();
+    assert_eq!(
+        phone.next().await,
+        Call::Input(touch(TouchAction::Move, 1.0))
+    );
+    assert!(
+        pc.screen
+            .input(phone_id, touch(TouchAction::Down, f32::NAN))
+            .is_err()
     );
     let one_point = ScreenInput::Swipe {
         points: vec![(0.1, 0.1)],

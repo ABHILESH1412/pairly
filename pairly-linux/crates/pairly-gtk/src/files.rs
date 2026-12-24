@@ -254,7 +254,7 @@ pub fn open(
 
 impl Ui {
     fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        self.toasts.add_toast(crate::toast(text));
     }
 
     fn begin(&self) {
@@ -289,7 +289,8 @@ impl Ui {
                 Err(e) => {
                     ui.status.set_icon_name(Some("dialog-warning-symbolic"));
                     ui.status.set_title("Can't Open This Folder");
-                    ui.status.set_description(Some(&e));
+                    ui.status
+                        .set_description(Some(&gtk::glib::markup_escape_text(&e)));
                     ui.stack.set_visible_child_name("status");
                 }
             },
@@ -373,7 +374,7 @@ impl Ui {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        let toast = adw::Toast::new(&format!("Downloaded {name}"));
+                        let toast = crate::toast(&format!("Downloaded {name}"));
                         toast.set_button_label(Some("Open"));
                         let window = ui.window.clone();
                         toast.connect_button_clicked(move |_| {

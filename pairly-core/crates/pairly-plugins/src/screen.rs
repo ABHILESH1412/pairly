@@ -12,7 +12,7 @@
 //! `screen.stopped` at the end. The viewer sends `screen.input` while watching and
 //! `screen.request {Stop}` to end it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -59,6 +59,11 @@ impl PacketBody for ScreenRequest {
 pub struct ScreenStarted {
     pub width: u32,
     pub height: u32,
+    /// This touch screen takes [`ScreenInput::Touch`], [`ScreenInput::ScrollAt`] and
+    /// [`ScreenInput::Combo`] as they happen. Without it (an older Pairly, or a phone that can
+    /// only replay whole gestures) the viewer sends finished taps and swipes.
+    #[serde(default)]
+    pub live: bool,
 }
 
 impl PacketBody for ScreenStarted {
@@ -139,6 +144,17 @@ pub enum ScreenKey {
     Down,
 }
 
+/// What a finger on a touch screen just did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchAction {
+    Down,
+    Move,
+    Up,
+    /// The touch ended without counting as one (the viewer lost the mouse mid-drag).
+    Cancel,
+}
+
 /// Which way a touchpad swipe's fingers moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -195,8 +211,22 @@ pub enum ScreenInput {
         dx: f32,
         dy: f32,
     },
-    /// A PC's screen: a key or text with modifiers held (shortcuts, function keys). With
-    /// neither, the modifiers alone are tapped (the Windows key opens the Start menu).
+    /// A live phone screen: one finger, as it moves. Moves are sent unreliably.
+    Touch {
+        action: TouchAction,
+        x: f32,
+        y: f32,
+    },
+    /// A live phone screen: mouse wheel steps (positive: down, right) with the pointer here.
+    ScrollAt {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    /// A PC's screen or a live phone's: a key or text with modifiers held (shortcuts, function
+    /// keys). With neither, the modifiers alone are tapped (the Windows key opens the Start
+    /// menu).
     Combo {
         key: Option<SpecialKey>,
         text: Option<String>,
@@ -278,6 +308,20 @@ impl ScreenInput {
                     dy: steps(dy)?,
                 }
             }
+            Self::Touch { action, x, y } => Self::Touch {
+                action,
+                x: unit(x)?,
+                y: unit(y)?,
+            },
+            Self::ScrollAt { x, y, dx, dy } => {
+                let steps = |v: f32| v.is_finite().then(|| v.clamp(-20.0, 20.0));
+                Self::ScrollAt {
+                    x: unit(x)?,
+                    y: unit(y)?,
+                    dx: steps(dx)?,
+                    dy: steps(dy)?,
+                }
+            }
             Self::Gesture { fingers, direction } if (3..=5).contains(&fingers) => {
                 Self::Gesture { fingers, direction }
             }
@@ -295,9 +339,17 @@ impl ScreenInput {
         })
     }
 
-    /// Only worth sending while fresh (pointer moves).
+    /// Only worth sending while fresh (the pointer or a finger moving, scrolling).
     fn is_motion(&self) -> bool {
-        matches!(self, Self::Pointer { .. })
+        matches!(
+            self,
+            Self::Pointer { .. }
+                | Self::ScrollAt { .. }
+                | Self::Touch {
+                    action: TouchAction::Move,
+                    ..
+                }
+        )
     }
 }
 
@@ -310,7 +362,7 @@ pub trait ScreenHost: Send + Sync + 'static {
     fn stop_sharing(&self, _from: &PeerInfo) {}
     fn input(&self, _from: &PeerInfo, _input: ScreenInput) {}
 
-    fn started(&self, _from: &PeerInfo, _width: u32, _height: u32) {}
+    fn started(&self, _from: &PeerInfo, _screen: ScreenStarted) {}
     fn frame(&self, _from: &PeerInfo, _frame: ScreenFrame) {}
     /// Sound to play along with the picture.
     fn audio(&self, _from: &PeerInfo, _audio: ScreenAudio) {}
@@ -322,8 +374,9 @@ pub trait ScreenHost: Send + Sync + 'static {
 pub struct ScreenPlugin {
     host: Arc<dyn ScreenHost>,
     peers: Peers,
-    /// Viewers the stream fell behind for: frames to them are skipped until a key frame.
-    behind: Mutex<HashSet<DeviceId>>,
+    /// Viewers missing frames (the stream fell behind, or its link was replaced): nothing more
+    /// goes to them until a key frame. The value: whether the encoder was asked for one.
+    behind: Mutex<HashMap<DeviceId, bool>>,
 }
 
 /// Links fast enough for video: the local network (or the in-process test network) and the
@@ -371,7 +424,8 @@ impl ScreenPlugin {
         })
     }
 
-    fn require_link(&self, peer: DeviceId) -> Result<()> {
+    /// Whether `peer`'s screen can be asked for over the link it's on now, or why not.
+    pub fn require_link(&self, peer: DeviceId) -> Result<()> {
         if can_stream(self.peers.transport(peer)) {
             Ok(())
         } else {
@@ -410,20 +464,12 @@ impl ScreenPlugin {
     }
 
     /// Sharer: the stream starts.
-    pub fn started(&self, peer: DeviceId, width: u32, height: u32) -> Result<()> {
+    pub fn started(&self, peer: DeviceId, screen: ScreenStarted) -> Result<()> {
         self.require_link(peer)?;
-        self.peers.send(
-            peer,
-            OutboundPacket::reliable(&ScreenStarted { width, height }, Priority::Control)?,
-        )
+        self.peers
+            .send(peer, OutboundPacket::reliable(&screen, Priority::Control)?)
     }
 
-    /// Sharer: one encoded frame. Returns `true` when the encoder should make a key frame
-    /// now: the link fell behind, so frames are skipped until the next key frame (a picture
-    /// can't be decoded without the ones before it).
-    ///
-    /// A key frame first drops the frames still waiting, so the viewer jumps to the present
-    /// instead of playing out a backlog.
     /// Sharer: a moment of sound for `peer`. Sound late by more than a moment is dropped
     /// rather than queued, so it never lags behind the picture.
     pub fn audio(&self, peer: DeviceId, audio: &ScreenAudio) -> Result<()> {
@@ -442,6 +488,12 @@ impl ScreenPlugin {
         self.peers.send(peer, packet)
     }
 
+    /// Sharer: one encoded frame. Returns `true` when the encoder should make a key frame
+    /// now: frames were lost, so more are skipped until the next key frame (a picture can't be
+    /// decoded without the ones before it).
+    ///
+    /// A key frame first drops the frames still waiting, so the viewer jumps to the present
+    /// instead of playing out a backlog.
     pub fn frame(&self, peer: DeviceId, frame: &ScreenFrame) -> Result<bool> {
         if frame.data.len() > MAX_FRAME {
             return Err(CoreError::Violation("screen frame too large"));
@@ -460,11 +512,11 @@ impl ScreenPlugin {
                 self.peers.drop_unreliable(peer, Priority::Video);
             }
             behind.remove(&peer);
-        } else if behind.contains(&peer) {
-            return Ok(false);
+        } else if let Some(asked) = behind.get_mut(&peer) {
+            return Ok(!std::mem::replace(asked, true));
         } else if backlog >= MAX_VIDEO_BACKLOG {
             debug!(%peer, backlog, "screen stream behind: skipping to the next key frame");
-            behind.insert(peer);
+            behind.insert(peer, true);
             return Ok(true);
         }
         drop(behind);
@@ -513,6 +565,12 @@ impl Plugin for ScreenPlugin {
             self.host.stop_sharing(&from);
             self.host.stopped(&from, NOT_ON_BLUETOOTH);
         }
+        // The frames still queued for the link this one replaces are gone: a stream in progress
+        // resumes from a key frame rather than showing a broken picture until the next one.
+        self.behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ctx.peer(), false);
         self.peers.insert(ctx);
     }
 
@@ -549,9 +607,14 @@ impl Plugin for ScreenPlugin {
                 Err(e) => debug!(peer = %from.id, error = %e, "bad screen.input"),
             },
             ScreenStarted::TYPE => match packet.body::<ScreenStarted>() {
-                Ok(s) => self
-                    .host
-                    .started(&from, s.width.min(8192), s.height.min(8192)),
+                Ok(s) => self.host.started(
+                    &from,
+                    ScreenStarted {
+                        width: s.width.min(8192),
+                        height: s.height.min(8192),
+                        live: s.live,
+                    },
+                ),
                 Err(e) => debug!(peer = %from.id, error = %e, "bad screen.started"),
             },
             ScreenFrame::TYPE => match packet.body::<ScreenFrame>() {
