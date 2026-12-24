@@ -19,16 +19,21 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.KeyboardCommandKey
 import androidx.compose.material.icons.outlined.ScreenRotation
 import androidx.compose.material.icons.outlined.ZoomInMap
 import androidx.compose.material.icons.outlined.ZoomOutMap
@@ -42,11 +47,14 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -55,11 +63,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -67,11 +75,19 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import dev.pairly.android.Pairly
 import dev.pairly.android.R
+import dev.pairly.android.ui.KeyCatcher
+import dev.pairly.android.ui.PcArrowKeys
+import dev.pairly.android.ui.PcKey
+import dev.pairly.android.ui.PcKeys
+import dev.pairly.android.ui.PcModifierKeys
+import dev.pairly.android.ui.PcOtherKeys
+import dev.pairly.android.ui.PcRepeatKey
+import dev.pairly.android.ui.rememberPcKeys
 import dev.pairly.android.ui.theme.PairlyTheme
 import dev.pairly.core.ffi.KeyData
-import dev.pairly.core.ffi.ModifiersData
 import dev.pairly.core.ffi.PointData
 import dev.pairly.core.ffi.ScreenInputData
+import dev.pairly.core.ffi.SwipeDirectionData
 
 /** The PC's stream reaching the phone (from the core, on its own threads). */
 object PcScreenSession {
@@ -101,7 +117,8 @@ object PcScreenSession {
 
 /**
  * The PC's screen, full screen, controlled by touch: tap to click, hold for a right click, drag
- * to drag, two fingers to scroll, pinch to zoom, and buttons to turn the view, zoom and type.
+ * to drag, two fingers to scroll, pinch to zoom, three fingers to switch desktop, and buttons to
+ * turn the view, zoom and type, with the keys a phone's keyboard doesn't have in a row below.
  */
 class PcScreenActivity : ComponentActivity() {
     private lateinit var device: String
@@ -374,60 +391,73 @@ private fun PcScreen(device: String, name: String, onRotate: () -> Unit) {
 
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    BoxWithConstraints(
-        Modifier.fillMaxSize().background(Color.Black).touchControl(device, viewport),
-        contentAlignment = Alignment.Center,
-    ) {
-        val (w, h) = size ?: (16 to 9)
-        val area = Size(constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat())
-        val ratio = w.toFloat() / h.toFloat()
-        val fitWidth = minOf(area.width, area.height * ratio)
-        val fit = Size(fitWidth, fitWidth / ratio)
-        SideEffect {
-            viewport.area = area
-            viewport.fit = fit
-            viewport.clamp() // after turning the phone
-        }
-        val density = LocalDensity.current
-        AndroidView(
-            factory = { context ->
-                TextureView(context).apply {
-                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-                            surfaceHolder[0] = Surface(texture)
-                            startDecoder()
+    val keys = rememberPcKeys(device)
+    var showKeys by rememberSaveable { mutableStateOf(true) }
+    var keysHeight by remember { mutableIntStateOf(0) }
+    val upright = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        BoxWithConstraints(
+            Modifier
+                .fillMaxSize()
+                // Upright there's room for the picture above the keyboard; on its side there isn't.
+                .then(if (upright) Modifier.imePadding() else Modifier)
+                .padding(bottom = with(LocalDensity.current) { (if (showKeys) keysHeight else 0).toDp() })
+                .clipToBounds()
+                .touchControl(device, viewport),
+            contentAlignment = Alignment.Center,
+        ) {
+            val (w, h) = size ?: (16 to 9)
+            val area = Size(constraints.maxWidth.toFloat(), constraints.maxHeight.toFloat())
+            val ratio = w.toFloat() / h.toFloat()
+            val fitWidth = minOf(area.width, area.height * ratio)
+            val fit = Size(fitWidth, fitWidth / ratio)
+            SideEffect {
+                viewport.area = area
+                viewport.fit = fit
+                viewport.clamp() // after turning the phone
+            }
+            val density = LocalDensity.current
+            AndroidView(
+                factory = { context ->
+                    TextureView(context).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                                surfaceHolder[0] = Surface(texture)
+                                startDecoder()
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
+
+                            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                                stopDecoder()
+                                surfaceHolder[0]?.release()
+                                surfaceHolder[0] = null
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}
                         }
-
-                        override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
-
-                        override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                            stopDecoder()
-                            surfaceHolder[0]?.release()
-                            surfaceHolder[0] = null
-                            return true
-                        }
-
-                        override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}
                     }
-                }
-            },
-            modifier = Modifier
-                .size(with(density) { fit.width.toDp() }, with(density) { fit.height.toDp() })
-                .graphicsLayer {
-                    scaleX = viewport.scale
-                    scaleY = viewport.scale
-                    translationX = viewport.offset.x
-                    translationY = viewport.offset.y
                 },
-        )
-        if (size == null || status != null) {
-            Text(
-                status?.let { stringResource(R.string.pc_screen_ended, it) } ?: waiting,
-                color = Color.White,
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(32.dp),
+                modifier = Modifier
+                    .size(with(density) { fit.width.toDp() }, with(density) { fit.height.toDp() })
+                    .graphicsLayer {
+                        scaleX = viewport.scale
+                        scaleY = viewport.scale
+                        translationX = viewport.offset.x
+                        translationY = viewport.offset.y
+                    },
             )
+            if (size == null || status != null) {
+                Text(
+                    status?.let { stringResource(R.string.pc_screen_ended, it) } ?: waiting,
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(32.dp),
+                )
+            }
         }
+        // Beside the picture, not in it: touching these mustn't touch the PC too.
         Column(
             Modifier.align(Alignment.CenterEnd).padding(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -441,8 +471,54 @@ private fun PcScreen(device: String, name: String, onRotate: () -> Unit) {
                 focus.requestFocus()
                 keyboard?.show()
             }
+            ScreenButton(
+                Icons.Outlined.KeyboardCommandKey,
+                stringResource(if (showKeys) R.string.pc_screen_hide_keys else R.string.pc_screen_show_keys),
+            ) { showKeys = !showKeys }
         }
-        PcKeyCatcher(device, focus)
+        if (showKeys) {
+            KeyBar(
+                device,
+                keys,
+                upright,
+                Modifier.align(Alignment.BottomCenter).imePadding().onSizeChanged { keysHeight = it.height },
+            )
+        }
+        KeyCatcher(focus, onText = keys::text, onBackspace = { keys.key(KeyData.Backspace) })
+    }
+}
+
+/** The PC's keys a phone's keyboard doesn't have, and going to the desktops beside this one. */
+@Composable
+private fun KeyBar(device: String, keys: PcKeys, upright: Boolean, modifier: Modifier) {
+    // As its touchpad does it: fingers moving left bring the next desktop.
+    fun desktop(direction: SwipeDirectionData) = Pairly.screenInput(device, ScreenInputData.Gesture(3u, direction))
+    val previous = stringResource(R.string.pc_screen_previous_desktop)
+    val next = stringResource(R.string.pc_screen_next_desktop)
+    val main = @Composable {
+        PcModifierKeys(keys)
+        PcKey("Tab") { keys.key(KeyData.Tab) }
+        PcKey("Esc") { keys.key(KeyData.Escape) }
+    }
+    val rest = @Composable {
+        PcArrowKeys(keys)
+        PcKey(previous) { desktop(SwipeDirectionData.RIGHT) }
+        PcKey(next) { desktop(SwipeDirectionData.LEFT) }
+        PcRepeatKey(keys, "⌫", KeyData.Backspace)
+        PcRepeatKey(keys, "⏎", KeyData.Enter)
+        PcOtherKeys(keys)
+    }
+    Column(
+        modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.6f)).padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        val rows = if (upright) listOf(main, rest) else listOf(@Composable { main(); rest() })
+        for (row in rows) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) { row() }
+        }
     }
 }
 
@@ -463,8 +539,9 @@ private enum class TwoFingers { Undecided, Pinch, Scroll }
 
 /**
  * Touch as a touch screen for the PC: tap = click, hold = right click, drag = drag (sent when
- * the finger lifts), two fingers = scroll (sent as you move). Pinching zooms the phone's view;
- * keep the two fingers down after pinching to move around.
+ * the finger lifts), two fingers = scroll (sent as you move), three fingers sideways = the next or
+ * previous desktop. Pinching zooms the phone's view; keep the two fingers down after pinching to
+ * move around.
  */
 private fun Modifier.touchControl(device: String, viewport: Viewport): Modifier = pointerInput(device, viewport) {
     val slop = viewConfiguration.touchSlop
@@ -481,13 +558,20 @@ private fun Modifier.touchControl(device: String, viewport: Viewport): Modifier 
         var scrollY = 0f
         var lastScroll = start
         var lastTime = start
+        var swipe = Offset.Zero // three fingers or more: how far they went
         while (true) {
             val event = awaitPointerEvent()
             val now = event.changes.first().uptimeMillis
             lastTime = now
             val pressed = event.changes.filter { it.pressed }
             if (pressed.isEmpty()) break
-            if (pressed.size >= 2) {
+            if (pressed.size >= 3 || fingers >= 3) {
+                if (fingers >= 3) {
+                    val moved = pressed.fold(Offset.Zero) { sum, c -> sum + c.position - c.previousPosition }
+                    swipe += moved / pressed.size.toFloat()
+                }
+                fingers = maxOf(fingers, pressed.size)
+            } else if (pressed.size == 2) {
                 val (a, b) = pressed
                 val mid = (a.position + b.position) / 2f
                 val dist = (a.position - b.position).getDistance()
@@ -528,6 +612,15 @@ private fun Modifier.touchControl(device: String, viewport: Viewport): Modifier 
             }
             event.changes.forEach { it.consume() }
         }
+        if (fingers >= 3 && swipe.getDistance() > SWIPE_DISTANCE.toPx()) {
+            val direction = when {
+                kotlin.math.abs(swipe.x) >= kotlin.math.abs(swipe.y) ->
+                    if (swipe.x < 0) SwipeDirectionData.LEFT else SwipeDirectionData.RIGHT
+                swipe.y < 0 -> SwipeDirectionData.UP
+                else -> SwipeDirectionData.DOWN
+            }
+            Pairly.screenInput(device, ScreenInputData.Gesture(fingers.coerceAtMost(5).toUByte(), direction))
+        }
         if (fingers >= 2) return@awaitEachGesture
         val (x, y) = points.first()
         val duration = lastTime - start
@@ -546,28 +639,5 @@ private const val SCROLL_EVERY_MS = 30L
 private const val LONG_PRESS_MS = 500L
 private const val MAX_POINTS = 120
 
-/** The phone's keyboard, typing on the PC (through remote input). */
-@Composable
-private fun PcKeyCatcher(device: String, focus: FocusRequester) {
-    val sentinel = "​"
-    val none = ModifiersData(ctrl = false, alt = false, shift = false, logo = false)
-    var value by remember { mutableStateOf(TextFieldValue(sentinel, TextRange(1))) }
-    BasicTextField(
-        value = value,
-        onValueChange = { new ->
-            when {
-                new.text.isEmpty() -> Pairly.inputKey(device, null, KeyData.Backspace, none)
-                new.text.length > sentinel.length -> {
-                    val typed = new.text.replace(sentinel, "")
-                    typed.split("\n").forEachIndexed { i, part ->
-                        if (i > 0) Pairly.inputKey(device, null, KeyData.Enter, none)
-                        if (part.isNotEmpty()) Pairly.inputKey(device, part, null, none)
-                    }
-                }
-            }
-            value = TextFieldValue(sentinel, TextRange(1))
-        },
-        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-        modifier = Modifier.size(1.dp).focusRequester(focus),
-    )
-}
+/** Three fingers must go this far to switch desktop. */
+private val SWIPE_DISTANCE = 48.dp

@@ -4,7 +4,7 @@ The Windows app: a tray app with the same pastel look as the Linux app, built wi
 [Tauri](https://tauri.app) (a Rust backend running the shared Pairly core, and a small
 HTML/CSS/JS window in `ui/`, no build step).
 
-Releases are built on GitHub's Windows machines (`.github/workflows/windows.yml`) and attached to
+Releases are built on GitHub's Windows machines (`.github/workflows/release.yml`) and attached to
 the GitHub release as `pairly-X.Y.Z-windows-x64-setup.exe`. The installer needs no admin rights.
 
 ## What it does

@@ -6,7 +6,8 @@ pkgdesc='Connect your Android phone and Linux PC: notifications, texts, calls, f
 arch=('x86_64' 'aarch64')
 url='https://github.com/ABHILESH1412/pairly'
 license=('GPL-3.0-or-later')
-depends=('dbus' 'gdk-pixbuf2' 'glib2' 'glibc' 'gtk4' 'hicolor-icon-theme' 'libadwaita' 'libgcc' 'pango')
+depends=('cairo' 'dbus' 'gdk-pixbuf2' 'glib2' 'glibc' 'gst-plugins-base-libs' 'gstreamer' 'gtk4'
+  'gtk4-layer-shell' 'hicolor-icon-theme' 'libadwaita' 'libgcc' 'pango')
 makedepends=('cargo')
 optdepends=(
   'bluez: connect over Bluetooth when there is no network'

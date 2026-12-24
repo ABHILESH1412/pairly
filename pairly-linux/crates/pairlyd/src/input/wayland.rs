@@ -1,18 +1,20 @@
 //! Wayland backend: the virtual pointer and virtual keyboard protocols, offered by wlroots-based
 //! compositors (Hyprland, Sway, river, …). No root, no portal prompt.
 //!
-//! The keyboard has no fixed layout: each character the phone types gets its own key in a
-//! keymap built on the fly, so any text (accents, emoji, other scripts) types correctly
-//! whatever the PC's layout is.
+//! The keyboard is a US one, every key where a real one has it: Hyprland looks its shortcuts up
+//! by the key's place in the PC's own layout, not by what our keymap says is there. Characters
+//! a US keyboard can't type (accents, emoji, other scripts) get spare keys, added as needed, so
+//! any text types correctly whatever the PC's layout is.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use evdev::KeyCode;
 use pairly_plugins::input::{
-    ButtonAction, KeyInput, Modifiers, MouseButton, PointerButton, PointerMotion, SpecialKey,
+    ButtonAction, KeyInput, MouseButton, PointerButton, PointerMotion, SpecialKey,
 };
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat};
@@ -224,74 +226,86 @@ impl Devices {
         Ok(())
     }
 
-    fn tap(&self, code: u32) {
-        let t = self.time();
-        self.keyboard.key(t, code, 1);
-        self.keyboard.key(t, code, 0);
+    fn press(&self, code: u32, down: bool) {
+        self.keyboard.key(self.time(), code, u32::from(down));
+    }
+
+    /// Press and let go, with Shift around it if `shift` (over the modifiers `held` already).
+    fn tap(&self, Tap { code, shift }: Tap, held: u32) {
+        let shift = shift && held & MOD_SHIFT == 0;
+        if shift {
+            self.press(SHIFT, true);
+            self.keyboard.modifiers(held | MOD_SHIFT, 0, 0, 0);
+        }
+        self.press(code, true);
+        self.press(code, false);
+        if shift {
+            self.press(SHIFT, false);
+            self.keyboard.modifiers(held, 0, 0, 0);
+        }
     }
 
     fn key_inner(&mut self, k: &KeyInput) -> Result<(), String> {
-        // Make sure every key we need exists, then send them.
-        let mut codes = Vec::new();
+        let text: Vec<char> = k
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .collect();
+        let m = k.modifiers;
+        let held: Vec<(u32, u32)> = [
+            (m.shift, SHIFT, MOD_SHIFT),
+            (m.ctrl, u32::from(KeyCode::KEY_LEFTCTRL.0), MOD_CONTROL),
+            (m.alt, u32::from(KeyCode::KEY_LEFTALT.0), MOD_ALT),
+            (m.logo, u32::from(KeyCode::KEY_LEFTMETA.0), MOD_SUPER),
+        ]
+        .into_iter()
+        .filter_map(|(on, code, bit)| on.then_some((code, bit)))
+        .collect();
+        // A new keymap clears what's held, so the first characters get theirs before that.
+        let (mut taps, mut done) = self.keys_for(&text)?;
         if let Some(special) = k.key {
-            codes.push(self.code(&special_keysym(special))?);
+            let code = special_code(special);
+            taps.insert(0, Tap { code, shift: false });
         }
-        for c in k.text.as_deref().unwrap_or("").chars() {
-            let name = match c {
-                '\n' | '\r' => "Return".to_owned(),
-                '\t' => "Tab".to_owned(),
-                c if c.is_control() => continue,
-                c => format!("U{:04X}", u32::from(c)),
-            };
-            codes.push(self.code(&name)?);
-        }
-        let held = self.hold(k.modifiers)?;
-        for code in codes {
-            self.tap(code);
-        }
-        self.release(&held);
-        Ok(())
-    }
-
-    /// The key for a keysym, adding it to the keymap (and re-uploading) if new.
-    fn code(&mut self, keysym: &str) -> Result<u32, String> {
-        if let Some(code) = self.keymap.find(keysym) {
-            return Ok(code);
-        }
-        let code = self.keymap.add(keysym);
-        self.upload_keymap()?;
-        Ok(code)
-    }
-
-    fn hold(&mut self, m: Modifiers) -> Result<Vec<u32>, String> {
-        let mut mask = 0;
-        let mut held = Vec::new();
-        for (on, sym, bit) in [
-            (m.shift, "Shift_L", MOD_SHIFT),
-            (m.ctrl, "Control_L", MOD_CONTROL),
-            (m.alt, "Alt_L", MOD_ALT),
-            (m.logo, "Super_L", MOD_SUPER),
-        ] {
-            if on {
-                let code = self.code(sym)?;
-                self.keyboard.key(self.time(), code, 1);
-                held.push(code);
-                mask |= bit;
-            }
+        let mask = held.iter().fold(0, |mask, (_, bit)| mask | bit);
+        for (code, _) in &held {
+            self.press(*code, true);
         }
         if mask != 0 {
             self.keyboard.modifiers(mask, 0, 0, 0);
         }
-        Ok(held)
-    }
-
-    fn release(&self, held: &[u32]) {
-        for code in held.iter().rev() {
-            self.keyboard.key(self.time(), *code, 0);
+        loop {
+            for tap in taps {
+                self.tap(tap, mask);
+            }
+            if done >= text.len() {
+                break;
+            }
+            // More different characters than spare keys: the next lot.
+            let more;
+            (taps, more) = self.keys_for(&text[done..])?;
+            done += more;
         }
-        if !held.is_empty() {
+        for (code, _) in held.iter().rev() {
+            self.press(*code, false);
+        }
+        if mask != 0 {
             self.keyboard.modifiers(0, 0, 0, 0);
         }
+        Ok(())
+    }
+
+    /// The keys that type the start of `text`, and how many characters that covers (at least
+    /// one). Uploads the keymap if it gained any.
+    fn keys_for(&mut self, text: &[char]) -> Result<(Vec<Tap>, usize), String> {
+        let (taps, changed) = self.keymap.fit(text);
+        if changed {
+            self.upload_keymap()?;
+        }
+        let covered = taps.len();
+        Ok((taps, covered))
     }
 }
 
@@ -350,82 +364,139 @@ impl super::Backend for Devices {
     }
 }
 
-pub(super) fn special_keysym(k: SpecialKey) -> String {
-    match k {
-        SpecialKey::Enter => "Return",
-        SpecialKey::Backspace => "BackSpace",
-        SpecialKey::Delete => "Delete",
-        SpecialKey::Tab => "Tab",
-        SpecialKey::Escape => "Escape",
-        SpecialKey::Left => "Left",
-        SpecialKey::Right => "Right",
-        SpecialKey::Up => "Up",
-        SpecialKey::Down => "Down",
-        SpecialKey::Home => "Home",
-        SpecialKey::End => "End",
-        SpecialKey::PageUp => "Prior",
-        SpecialKey::PageDown => "Next",
-        SpecialKey::Space => "space",
-        SpecialKey::F(n) => return format!("F{}", n.clamp(1, 24)),
-        SpecialKey::VolumeUp => "XF86AudioRaiseVolume",
-        SpecialKey::VolumeDown => "XF86AudioLowerVolume",
-        SpecialKey::Mute => "XF86AudioMute",
-    }
-    .to_owned()
+const SHIFT: u32 = KeyCode::KEY_LEFTSHIFT.0 as u32;
+
+/// One key to press: its evdev code, and whether Shift goes with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tap {
+    code: u32,
+    shift: bool,
 }
 
-/// Keysyms by key: evdev code `i + 1` carries `keysyms[i]` (xkb keycode `i + 9`).
+fn special_code(k: SpecialKey) -> u32 {
+    match k {
+        // F13 to F24 follow each other, apart from the first twelve.
+        SpecialKey::F(n @ 13..) => 170 + u32::from(n.min(24)),
+        k => u32::from(super::uinput::special(k).0),
+    }
+}
+
+/// The keys that aren't characters, with what they carry (alone, and with Shift).
+const SPECIAL: [(SpecialKey, &str); 17] = [
+    (SpecialKey::Enter, "Return"),
+    (SpecialKey::Backspace, "BackSpace"),
+    (SpecialKey::Delete, "Delete"),
+    (SpecialKey::Tab, "Tab, ISO_Left_Tab"),
+    (SpecialKey::Escape, "Escape"),
+    (SpecialKey::Left, "Left"),
+    (SpecialKey::Right, "Right"),
+    (SpecialKey::Up, "Up"),
+    (SpecialKey::Down, "Down"),
+    (SpecialKey::Home, "Home"),
+    (SpecialKey::End, "End"),
+    (SpecialKey::PageUp, "Prior"),
+    (SpecialKey::PageDown, "Next"),
+    (SpecialKey::Space, "space"),
+    (SpecialKey::VolumeUp, "XF86AudioRaiseVolume"),
+    (SpecialKey::VolumeDown, "XF86AudioLowerVolume"),
+    (SpecialKey::Mute, "XF86AudioMute"),
+];
+
+const MODIFIERS: [(KeyCode, &str, &str); 4] = [
+    (KeyCode::KEY_LEFTSHIFT, "Shift_L", "Shift"),
+    (KeyCode::KEY_LEFTCTRL, "Control_L", "Control"),
+    (KeyCode::KEY_LEFTALT, "Alt_L", "Mod1"),
+    (KeyCode::KEY_LEFTMETA, "Super_L", "Mod4"),
+];
+
+/// Keys for characters a US keyboard doesn't have. A desktop may take the key at one of these
+/// for a shortcut of its own, so they're ones that mean nothing on most keyboards (or the
+/// keypad's): never media keys, Print Screen or modifiers.
+const SPARE: [u32; 41] = [
+    71, 72, 73, 75, 76, 77, 79, 80, 81, 82, 83, 86, 89, 90, 91, 92, 93, 94, 95, 101, 112, 117, 118,
+    121, 122, 123, 124, 141, 146, 160, 170, 175, 176, 196, 197, 198, 199, 211, 214, 222, 240,
+];
+
+/// What the keyboard's keys carry: a US keyboard, and in its spare keys the other characters.
 #[derive(Default)]
 struct Keymap {
-    keysyms: Vec<String>,
-    index: HashMap<String, u32>,
+    /// `extra[i]` is on `SPARE[i]`.
+    extra: Vec<char>,
 }
 
-/// xkb keycodes stop at 255.
-const MAX_KEYS: usize = 247;
-
 impl Keymap {
-    fn find(&self, keysym: &str) -> Option<u32> {
-        self.index.get(keysym).copied()
-    }
-
-    fn add(&mut self, keysym: &str) -> u32 {
-        if self.keysyms.len() >= MAX_KEYS {
-            // Full (lots of distinct characters): start over.
-            self.keysyms.clear();
-            self.index.clear();
+    /// The keys for the start of `text`: as many characters as the spare keys can carry at once
+    /// (at least one), one key each. Also whether the keymap changed.
+    fn fit(&mut self, text: &[char]) -> (Vec<Tap>, bool) {
+        let mut taps = Vec::with_capacity(text.len());
+        let mut changed = false;
+        for &c in text {
+            if let Some((key, shift)) = super::uinput::us_key(c) {
+                let code = u32::from(key.0);
+                taps.push(Tap { code, shift });
+                continue;
+            }
+            let at = match self.extra.iter().position(|e| *e == c) {
+                Some(at) => at,
+                None => {
+                    if self.extra.len() == SPARE.len() {
+                        if !taps.is_empty() {
+                            break; // these first: they may use what's there now
+                        }
+                        self.extra.clear();
+                    }
+                    self.extra.push(c);
+                    changed = true;
+                    self.extra.len() - 1
+                }
+            };
+            let code = SPARE[at];
+            taps.push(Tap { code, shift: false });
         }
-        self.keysyms.push(keysym.to_owned());
-        let code = u32::try_from(self.keysyms.len()).unwrap_or(1);
-        self.index.insert(keysym.to_owned(), code);
-        code
+        (taps, changed)
     }
 
     fn render(&self) -> String {
-        let mut keycodes = String::new();
-        let mut symbols = String::new();
-        let mut mods: Vec<(&str, usize)> = Vec::new();
-        for (i, sym) in self.keysyms.iter().enumerate() {
-            keycodes.push_str(&format!("    <K{i}> = {};\n", i + 9));
-            symbols.push_str(&format!("    key <K{i}> {{ [ {sym} ] }};\n"));
-            let modifier = match sym.as_str() {
-                "Shift_L" => Some("Shift"),
-                "Control_L" => Some("Control"),
-                "Alt_L" => Some("Mod1"),
-                "Super_L" => Some("Mod4"),
-                _ => None,
-            };
-            if let Some(m) = modifier {
-                mods.push((m, i));
+        // By key: what it carries alone, and with Shift.
+        let mut keys: BTreeMap<u32, String> = BTreeMap::new();
+        let sym = |c: char| format!("U{:04X}", u32::from(c));
+        for shifted in [false, true] {
+            for c in '!'..='~' {
+                if let Some((key, shift)) = super::uinput::us_key(c)
+                    && shift == shifted
+                {
+                    let carries = keys.entry(u32::from(key.0)).or_default();
+                    if shifted {
+                        carries.push_str(", ");
+                    }
+                    carries.push_str(&sym(c));
+                }
             }
         }
-        for (m, i) in mods {
-            symbols.push_str(&format!("    modifier_map {m} {{ <K{i}> }};\n"));
+        for (key, name) in SPECIAL {
+            keys.insert(special_code(key), name.to_owned());
         }
-        if self.keysyms.is_empty() {
-            // An empty keymap is invalid; give it one harmless key.
-            keycodes.push_str("    <K0> = 9;\n");
-            symbols.push_str("    key <K0> { [ VoidSymbol ] };\n");
+        for n in 1..=24 {
+            keys.insert(special_code(SpecialKey::F(n)), format!("F{n}"));
+        }
+        for (key, name, _) in MODIFIERS {
+            keys.insert(u32::from(key.0), name.to_owned());
+        }
+        for (code, c) in SPARE.iter().zip(&self.extra) {
+            keys.insert(*code, sym(*c));
+        }
+        let mut keycodes = String::new();
+        let mut symbols = String::new();
+        for (code, carries) in keys {
+            // xkb counts keys from 8.
+            keycodes.push_str(&format!("    <K{code}> = {};\n", code + 8));
+            symbols.push_str(&format!("    key <K{code}> {{ [ {carries} ] }};\n"));
+        }
+        for (key, _, modifier) in MODIFIERS {
+            symbols.push_str(&format!(
+                "    modifier_map {modifier} {{ <K{}> }};\n",
+                key.0
+            ));
         }
         format!(
             "xkb_keymap {{\n\
@@ -441,19 +512,158 @@ impl Keymap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pairly_plugins::input::Modifiers;
 
     #[test]
-    fn keymap_grows_and_maps_modifiers() {
+    fn keys_sit_where_a_real_keyboard_has_them() {
+        let text = Keymap::default().render();
+        for line in [
+            "<K18> = 26;",
+            "key <K18> { [ U0065, U0045 ] };",
+            "key <K2> { [ U0031, U0021 ] };",
+            "key <K15> { [ Tab, ISO_Left_Tab ] };",
+            "key <K105> { [ Left ] };",
+            "key <K125> { [ Super_L ] };",
+            "key <K63> { [ F5 ] };",
+            "key <K183> { [ F13 ] };",
+            "modifier_map Mod4 { <K125> };",
+        ] {
+            assert!(text.contains(line), "{line} in {text}");
+        }
+        // No key may be both a spare one and one of the keyboard's own.
+        for code in SPARE {
+            assert!(!text.contains(&format!("<K{code}>")), "{code} is taken");
+        }
+    }
+
+    #[test]
+    fn other_characters_get_spare_keys() {
         let mut k = Keymap::default();
-        assert!(k.render().contains("VoidSymbol"));
-        assert_eq!(k.add("U00E9"), 1);
-        assert_eq!(k.add("Control_L"), 2);
-        assert_eq!(k.find("U00E9"), Some(1));
-        let text = k.render();
-        assert!(text.contains("<K0> = 9;"));
-        assert!(text.contains("key <K0> { [ U00E9 ] };"));
-        assert!(text.contains("modifier_map Control { <K1> };"));
-        assert_eq!(special_keysym(SpecialKey::F(5)), "F5");
-        assert_eq!(special_keysym(SpecialKey::PageDown), "Next");
+        let chars: Vec<char> = "aA?é€é".chars().collect();
+        let (taps, changed) = k.fit(&chars);
+        assert!(changed);
+        let codes: Vec<(u32, bool)> = taps.iter().map(|t| (t.code, t.shift)).collect();
+        assert_eq!(
+            codes,
+            [
+                (30, false),
+                (30, true),
+                (53, true),
+                (71, false),
+                (72, false),
+                (71, false)
+            ]
+        );
+        assert!(k.render().contains("key <K71> { [ U00E9 ] };"));
+        assert!(!k.fit(&chars).1, "nothing new");
+
+        // More than fit at once: in several goes, none lost.
+        let many: Vec<char> = ('\u{4e00}'..).take(100).collect();
+        let (mut done, mut goes) = (0, 0);
+        while done < many.len() {
+            let (taps, _) = k.fit(&many[done..]);
+            assert!(!taps.is_empty());
+            for (tap, c) in taps.iter().zip(&many[done..]) {
+                let at = SPARE.iter().position(|s| *s == tap.code).expect("spare");
+                assert_eq!(k.extra[at], *c);
+            }
+            done += taps.len();
+            goes += 1;
+        }
+        assert_eq!((done, goes), (100, 3));
+    }
+
+    /// On a real Hyprland: `cargo test -p pairlyd -- --ignored shortcuts_reach_hyprland`.
+    /// Adds shortcuts nobody has (every modifier held), sends them, and takes them away again.
+    #[test]
+    #[ignore = "needs a running Hyprland"]
+    fn shortcuts_reach_hyprland() {
+        use crate::input::Backend;
+        let eval = |code: &str| {
+            let out = std::process::Command::new("hyprctl")
+                .args(["eval", code])
+                .output()
+                .expect("hyprctl");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let dir = std::env::temp_dir();
+        let letter = |c: &str| (None, Some(c.to_owned()));
+        let special = |k| (Some(k), None);
+        let keys = [
+            ("E", letter("e")),
+            ("Z", letter("z")),
+            ("1", letter("1")),
+            ("period", letter(".")),
+            ("Tab", special(SpecialKey::Tab)),
+            ("RETURN", special(SpecialKey::Enter)),
+            ("SPACE", special(SpecialKey::Space)),
+            ("left", special(SpecialKey::Left)),
+            ("right", special(SpecialKey::Right)),
+            ("F5", special(SpecialKey::F(5))),
+        ];
+        let mut devices = open().expect("virtual input");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut missing = Vec::new();
+        for (name, (key, text)) in keys {
+            let mark = dir.join(format!("pairly-shortcut-{}-{name}", std::process::id()));
+            let combo = format!("SUPER + CTRL + ALT + SHIFT + {name}");
+            let said = eval(&format!(
+                "hl.bind(\"{combo}\", hl.dsp.exec_cmd(\"touch {}\"))",
+                mark.display()
+            ));
+            assert_eq!(said, "ok", "adding {combo}");
+            devices
+                .key(&KeyInput {
+                    text,
+                    key,
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        alt: true,
+                        shift: true,
+                        logo: true,
+                    },
+                })
+                .expect("send");
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            eval(&format!("hl.unbind(\"{combo}\")"));
+            if std::fs::remove_file(&mark).is_err() {
+                missing.push(name);
+            }
+        }
+        assert!(missing.is_empty(), "never arrived: {missing:?}");
+    }
+
+    /// Types into a terminal of its own: `cargo test -p pairlyd -- --ignored text_arrives`.
+    #[test]
+    #[ignore = "needs a Wayland desktop and kitty; takes the focus for a moment"]
+    fn text_arrives_as_typed() {
+        use crate::input::Backend;
+        let file = std::env::temp_dir().join(format!("pairly-typed-{}", std::process::id()));
+        let han: String = ('\u{4e00}'..).take(60).collect();
+        let text = format!(
+            "Hello, World_1! ~/a|b \"q\" W\u{f6}rld \u{20ac}5 \u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947} \u{1f600} {han}?"
+        );
+        let mut terminal = std::process::Command::new("kitty")
+            .args(["--class", "pairly-test", "sh", "-c"])
+            .arg(format!("head -n1 > {}", file.display()))
+            .spawn()
+            .expect("kitty");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let mut devices = open().expect("virtual input");
+        for typed in [text.clone(), "\n".to_owned()] {
+            devices
+                .key(&KeyInput {
+                    text: Some(typed),
+                    key: None,
+                    modifiers: Modifiers::default(),
+                })
+                .expect("send");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let got = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = terminal.kill();
+        let _ = terminal.wait();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(got.trim_end_matches('\n'), text);
     }
 }

@@ -345,6 +345,10 @@ pub fn run(title: &str, pc: bool) {
                         // window stays as big as it was made.
                         let reshape = old_w == 0 || (old_w > old_h) != (w > h);
                         stack.set_visible_child_name("video");
+                        // Shortcuts go there from the start; once released, they stay released.
+                        if pc && old_w == 0 {
+                            control_toggle.set_active(true);
+                        }
                         window_title.set_subtitle(if pc {
                             "Use the mouse and keyboard to control it"
                         } else {

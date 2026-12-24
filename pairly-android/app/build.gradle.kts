@@ -21,10 +21,10 @@ android {
     // Release signing comes from keystore.properties next to this project (never committed):
     //   storeFile=/path/to/pairly-release.jks
     //   keyAlias=pairly
-    // The passwords come from PAIRLY_STORE_PASSWORD / PAIRLY_KEY_PASSWORD (scripts/release.sh
-    // asks for them), or storePassword= / keyPassword= lines in the file if you prefer.
-    // Without it, release builds are signed with the debug key: fine for testing on your own
-    // phone, never for publishing (scripts/release.sh refuses).
+    // The passwords come from PAIRLY_STORE_PASSWORD / PAIRLY_KEY_PASSWORD, or storePassword= /
+    // keyPassword= lines in the file if you prefer. Without it, release builds are signed with
+    // the debug key: fine for testing on your own phone. Published ones are built and signed on
+    // GitHub (.github/workflows/release.yml).
     val signing = rootProject.file("keystore.properties").takeIf { it.exists() }?.let { file ->
         Properties().apply { file.inputStream().use(::load) }
     }
@@ -48,7 +48,12 @@ android {
             applicationIdSuffix = ".dev"
         }
         release {
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            // -Ppairly.unsigned: left for .github/workflows/release.yml to sign.
+            signingConfig = if (providers.gradleProperty("pairly.unsigned").isPresent) {
+                null
+            } else {
+                signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

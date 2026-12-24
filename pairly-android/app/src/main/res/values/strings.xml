@@ -186,6 +186,10 @@
     <string name="pc_screen_rotate">Turn the view</string>
     <string name="pc_screen_zoom">Zoom in</string>
     <string name="pc_screen_fit">Fit to screen</string>
+    <string name="pc_screen_show_keys">Show the PC\'s keys</string>
+    <string name="pc_screen_hide_keys">Hide the PC\'s keys</string>
+    <string name="pc_screen_previous_desktop">◀ Desktop</string>
+    <string name="pc_screen_next_desktop">Desktop ▶</string>
     <string name="pc_screen_waiting">Waiting for %1$s…</string>
     <string name="pc_screen_ended">Screen sharing ended: %1$s</string>
     <string name="helper_setting">Share the screen without asking</string>

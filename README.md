@@ -63,10 +63,14 @@ clipboard, media, screens and remote control, all end-to-end encrypted.
 - 🚀 **No "Start recording?" prompt, real touches:** set up once (below) and the phone shares
   its screen straight away, with the phone's sound and live control: it follows your drags as
   you make them, and takes shortcuts such as Ctrl+C and Alt+Tab.
-- 🎮 **Control mode (PC to PC):** press the ⌨ button, or go full screen, and *everything* goes
-  to the other PC: the Windows/Super key, Alt+Tab, shortcuts, and touchpad swipes for switching
+- 🎮 **Control mode (PC to PC):** while the other PC's screen is in front, *everything* goes
+  there: the Windows/Super key, Alt+Tab, shortcuts, and touchpad swipes for switching
   desktops. Press **Ctrl+Alt** on their own and let go to get your keys back (Ctrl+Alt+anything
-  still goes to the other PC).
+  still goes to the other PC); the ⌨ button turns it on again.
+- ⌨️ **A PC's keys on the phone:** Super, Ctrl, Alt, Shift, Tab, the arrows, F1 to F12 and more
+  in a row under the PC's screen. Ctrl, Alt, Shift and Super stay held for the next key (Super,
+  then E: Super+E; Super twice: Super on its own). Swipe sideways with three fingers to switch
+  desktop.
 
 ### 🖱️ Remote control
 - **Touchpad and keyboard:** your phone moves the PC's mouse and types on it.
@@ -104,7 +108,7 @@ clipboard, media, screens and remote control, all end-to-end encrypted.
 | Copy and paste pictures | ✅ | ✅ | ✅ |
 | See and control the other screen | ✅ | ✅ | ✅ |
 | Sound with the screen | ✅ | ✅ | ✅ (Android 10+) |
-| Control mode (every key and gesture) | ✅ | ✅ | — |
+| Control mode (every key and gesture) | ✅ | ✅ | ✅ (a row of keys) |
 | Phone camera as webcam | ✅ (one-time setup) | ⏳ not yet | ✅ (films) |
 | Phone as touchpad, keyboard, presenter | ✅ | ✅ | ✅ |
 | Media control | ✅ | ✅ | ✅ |
@@ -375,8 +379,9 @@ which screen sharing already uses.
 All three apps **update themselves** when a new version is released here, and tell you when
 they did. You can switch this off in each app's Settings → **Updates**.
 
-- 🔏 **Signed:** updates are only installed if they carry the project's signature. A tampered
-  download, or a hijacked GitHub account, can't push anything to your devices.
+- 🔏 **Signed:** updates are only installed if they carry the project's signature, so a tampered
+  download can't get onto your devices. GitHub builds and signs each release, in the open: see
+  the [release workflow](.github/workflows/release.yml).
 - 📦 **The Flatpak** updates itself the same way, from the signed `.flatpak` in each release.
 - 🐧 **The Arch package** (`makepkg`, under `/usr`) is left to your package manager: Pairly tells
   you when there's a new version.

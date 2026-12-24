@@ -249,6 +249,8 @@ class PairlyAccessibility : AccessibilityService() {
                     }
                     // Only sent while the screen helper takes them.
                     is ScreenInputData.Touch, is ScreenInputData.ScrollAt, is ScreenInputData.Combo -> {}
+                    // Only for a PC's screen.
+                    is ScreenInputData.Gesture -> {}
                 }
             }.onFailure { Log.w(TAG, "screen input failed", it) }
         }

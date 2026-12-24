@@ -169,6 +169,8 @@ for (const type of ["pointerdown", "keydown"]) {
 
 /** Whether the phone takes touches, scrolling and shortcuts as they happen. */
 let live = false;
+/** Another PC: turns Control mode on when its screen first shows (once; see controlMode). */
+let startControl = null;
 
 function onMessage(msg) {
   const bytes = msg instanceof ArrayBuffer ? new Uint8Array(msg) : new Uint8Array(msg);
@@ -179,6 +181,8 @@ function onMessage(msg) {
     canvas.width = view.getUint32(1);
     canvas.height = view.getUint32(5);
     live = bytes[9] === 1;
+    startControl?.();
+    startControl = null;
     clearTimeout(slowTimer);
     // The picture is new from here on (the phone turned, or the sharing started over).
     waitingForKey = true;
@@ -508,7 +512,7 @@ function pcControls() {
 }
 
 /** Control mode: Windows' own shortcuts go to the other PC too, while this window is in front.
- *  On with its button or in full screen; Ctrl+Alt pressed and let go on their own turns it off
+ *  On from the start, with its button and in full screen; Ctrl+Alt pressed and let go on their own turns it off
  *  (Ctrl+Alt+anything still goes there). */
 function controlMode(keys) {
   const button = keys.querySelector("#control");
@@ -529,6 +533,7 @@ function controlMode(keys) {
       await win.setFullscreen(false).catch(() => {});
     }
   }
+  startControl = () => set(true);
   button.addEventListener("click", () => set(!on));
   document.getElementById("release").addEventListener("click", () => set(false));
   keys.querySelector("#fullscreen").addEventListener("click", async () => {

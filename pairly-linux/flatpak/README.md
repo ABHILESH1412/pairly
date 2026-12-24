@@ -2,8 +2,8 @@
 
 One build of the Linux app for every distribution (Ubuntu, Fedora, Debian, Mint, openSUSE,
 Arch…), on the GNOME 50 runtime. Every release attaches it as `pairly-X.Y.Z-x86_64.flatpak`,
-built by `scripts/release.sh`, which also regenerates `cargo-sources.json` (the Rust crates the
-offline build uses) from `Cargo.lock`.
+built on GitHub (`.github/workflows/release.yml`). `scripts/release.sh` regenerates
+`cargo-sources.json` (the Rust crates the offline build uses) from `Cargo.lock`.
 
 ## Install a release
 

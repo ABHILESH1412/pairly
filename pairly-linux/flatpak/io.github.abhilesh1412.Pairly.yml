@@ -1,7 +1,7 @@
 # Pairly for Linux as a Flatpak: one build for every distribution (Ubuntu, Fedora, Debian,
 # Mint, openSUSE, Arch…), on the GNOME runtime.
 #
-# scripts/release.sh builds it into pairly-X.Y.Z-x86_64.flatpak for each release; README.md in
+# GitHub builds it into pairly-X.Y.Z-x86_64.flatpak for each release (release.yml); README.md in
 # this folder shows how to build and try it by hand. cargo-sources.json lists every Rust crate
 # (Flatpak builds offline); the release script regenerates it from Cargo.lock.
 #

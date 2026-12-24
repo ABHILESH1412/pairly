@@ -146,6 +146,7 @@ object ShellScreen {
                     ByteBuffer.allocate(16).putFloat(input.x).putFloat(input.y).putFloat(input.dx).putFloat(input.dy).array(),
                 )
                 is ScreenInputData.Combo -> combo(wire, input)
+                is ScreenInputData.Gesture -> {} // only for a PC's screen
                 is ScreenInputData.Text -> {
                     // Key presses type only what a keyboard has. Anything else (other scripts,
                     // emoji) and pasted text (whose line breaks mustn't press Enter) goes into

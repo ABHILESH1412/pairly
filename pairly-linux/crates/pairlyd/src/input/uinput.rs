@@ -52,7 +52,7 @@ fn letter(c: char) -> Option<KeyCode> {
 }
 
 /// The US-layout key (and whether Shift is needed) for a character.
-fn us_key(c: char) -> Option<(KeyCode, bool)> {
+pub(super) fn us_key(c: char) -> Option<(KeyCode, bool)> {
     use KeyCode as K;
     if let Some(k) = letter(c) {
         return Some((k, c.is_ascii_uppercase()));
@@ -112,7 +112,7 @@ fn us_key(c: char) -> Option<(KeyCode, bool)> {
     })
 }
 
-fn special(k: SpecialKey) -> KeyCode {
+pub(super) fn special(k: SpecialKey) -> KeyCode {
     use KeyCode as K;
     match k {
         SpecialKey::Enter => K::KEY_ENTER,

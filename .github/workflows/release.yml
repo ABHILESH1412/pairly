@@ -1,0 +1,204 @@
+# Builds and publishes a release, on GitHub's machines.
+#
+# - A version tag (vX.Y.Z, pushed by scripts/release.sh): builds everything, signs it and
+#   publishes the release. If anything fails, nothing is published.
+# - Started by hand (Actions → Release → Run workflow): a rehearsal. The same builds and
+#   signatures, from the branch as it is, but nothing is published.
+#
+# Only the last job gets the signing keys. It runs no code from outside this repository except
+# GitHub's own actions and the signing tools: whatever a dependency does while it's compiled, it
+# can't reach a key.
+#
+# Secrets (Settings → Secrets and variables → Actions), see docs/releasing.md:
+#   ANDROID_RELEASE_KEY                 base64 of ~/pairly-release.jks
+#   ANDROID_RELEASE_KEY_PASSWORD        that key's password
+#   TAURI_SIGNING_PRIVATE_KEY           base64 of ~/pairly-update.key (Linux and Windows updates)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  that key's password
+
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        run: scripts/ci/check-version.sh "$GITHUB_REF" >> "$GITHUB_OUTPUT"
+
+  core-tests:
+    name: Test the core
+    needs: version
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --workspace --locked
+        working-directory: pairly-core
+
+  linux:
+    name: Linux app
+    needs: version
+    runs-on: ubuntu-26.04
+    # Arch, with the libraries its package recipe names: that list is checked along the way.
+    container: archlinux:latest
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the compiler and libraries
+        run: |
+          source pairly-linux/packaging/arch/PKGBUILD
+          pacman -Syu --noconfirm --needed base-devel "${depends[@]}" "${makedepends[@]}"
+        shell: bash
+      - name: Test
+        run: cargo test --workspace --locked
+        working-directory: pairly-linux
+      - name: Build
+        run: cargo build --release --locked
+        working-directory: pairly-linux
+      - run: scripts/ci/linux-bundle.sh "$VERSION" out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  flatpak:
+    name: Flatpak
+    needs: version
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      APP_ID: io.github.abhilesh1412.Pairly
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the Flatpak builder
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq flatpak flatpak-builder appstream-compose
+          # Ubuntu keeps programs from making sandboxes of their own, which is how it builds.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Build
+        run: |
+          flatpak-builder --user --install-deps-from=flathub --force-clean --disable-rofiles-fuse \
+            --state-dir="$RUNNER_TEMP/state" --repo="$RUNNER_TEMP/repo" "$RUNNER_TEMP/build" \
+            "pairly-linux/flatpak/$APP_ID.yml"
+      - name: Make the file to download
+        run: |
+          mkdir out
+          # Installing the file fetches the GNOME runtime from Flathub when it's missing.
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            "$RUNNER_TEMP/repo" "out/pairly-$VERSION-x86_64.flatpak" "$APP_ID"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flatpak
+          path: out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  android:
+    name: Android app
+    needs: version
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the Rust parts
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install cargo-ndk --locked
+      - name: Build (not signed yet)
+        working-directory: pairly-android
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          ./gradlew --no-daemon -Ppairly.unsigned assembleRelease
+      - run: |
+          mkdir out
+          cp pairly-android/app/build/outputs/apk/release/app-release-unsigned.apk \
+            "out/pairly-$VERSION-unsigned.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  windows:
+    name: Windows app
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use the update key's public half from the repository
+        run: python pairly-windows/scripts/set_update_key.py
+      - name: Install the Tauri command-line tool
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build the installer (its update signature comes later)
+        working-directory: pairly-windows/src-tauri
+        run: cargo tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - run: |
+          mkdir out
+          cp pairly-windows/src-tauri/target/release/bundle/nsis/*-setup.exe \
+            "out/pairly-$VERSION-windows-x64-setup.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Sign and publish
+    needs: [version, core-tests, linux, flatpak, android, windows]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the notes may come from the commits since the last release
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq minisign
+      - name: Sign, check and publish
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PUBLISH: ${{ github.event_name == 'push' && '1' || '0' }}
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_RELEASE_KEY: ${{ secrets.ANDROID_RELEASE_KEY }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          UPDATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: scripts/ci/publish.sh "$VERSION" out

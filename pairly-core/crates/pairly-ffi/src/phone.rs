@@ -569,6 +569,20 @@ pub enum ScreenInputData {
         shift: bool,
         meta: bool,
     },
+    /// On a PC's screen: a swipe with several fingers, as on its touchpad (switches desktop).
+    Gesture {
+        fingers: u8,
+        direction: SwipeDirectionData,
+    },
+}
+
+/// Where the fingers went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SwipeDirectionData {
+    Left,
+    Right,
+    Up,
+    Down,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -784,7 +798,7 @@ impl TryFrom<ScreenInputData> for pairly_plugins::screen::ScreenInput {
     type Error = PairlyError;
 
     fn try_from(input: ScreenInputData) -> Result<Self, PairlyError> {
-        use pairly_plugins::screen::{ScreenInput, ScreenKey};
+        use pairly_plugins::screen::{ScreenInput, ScreenKey, SwipeDirection};
         Ok(match input {
             ScreenInputData::Tap { x, y } => ScreenInput::Tap { x, y },
             ScreenInputData::LongPress { x, y } => ScreenInput::LongPress { x, y },
@@ -811,6 +825,15 @@ impl TryFrom<ScreenInputData> for pairly_plugins::screen::ScreenInput {
             },
             ScreenInputData::Text { text } => ScreenInput::Text { text },
             ScreenInputData::Scroll { dx, dy } => ScreenInput::Scroll { dx, dy },
+            ScreenInputData::Gesture { fingers, direction } => ScreenInput::Gesture {
+                fingers,
+                direction: match direction {
+                    SwipeDirectionData::Left => SwipeDirection::Left,
+                    SwipeDirectionData::Right => SwipeDirection::Right,
+                    SwipeDirectionData::Up => SwipeDirection::Up,
+                    SwipeDirectionData::Down => SwipeDirection::Down,
+                },
+            },
             ScreenInputData::Touch { .. }
             | ScreenInputData::ScrollAt { .. }
             | ScreenInputData::Combo { .. } => {

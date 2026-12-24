@@ -23,7 +23,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -77,9 +76,6 @@ private const val TAP_MS = 250L
 private const val FRAME_MS = 16L
 /** After a tap, how long a new touch turns into a drag (as laptop touchpads do). */
 private const val DRAG_WINDOW_MS = 200L
-/** Held arrow keys repeat like a keyboard's: after this, then every REPEAT_MS. */
-private const val REPEAT_DELAY_MS = 400L
-private const val REPEAT_MS = 60L
 
 /** Accumulates finger movement and sends it once per frame. */
 private class Mover(private val device: String) {
@@ -124,15 +120,7 @@ fun RemoteInputScreen(device: Device, onBack: () -> Unit) {
             mover.flush()
         }
     }
-    var mods by remember { mutableStateOf(ModifiersData(ctrl = false, alt = false, shift = false, logo = false)) }
-    fun key(k: KeyData) {
-        Pairly.inputKey(device.id, null, k, mods)
-        mods = ModifiersData(ctrl = false, alt = false, shift = false, logo = false)
-    }
-    fun text(t: String) {
-        Pairly.inputKey(device.id, t, null, mods)
-        mods = ModifiersData(ctrl = false, alt = false, shift = false, logo = false)
-    }
+    val keys = rememberPcKeys(device.id)
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     Scaffold(
@@ -160,26 +148,22 @@ fun RemoteInputScreen(device: Device, onBack: () -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                FilterChip(mods.ctrl, { mods = mods.copy(ctrl = !mods.ctrl) }, { Text("Ctrl") })
-                FilterChip(mods.alt, { mods = mods.copy(alt = !mods.alt) }, { Text("Alt") })
-                FilterChip(mods.shift, { mods = mods.copy(shift = !mods.shift) }, { Text("Shift") })
-                FilterChip(mods.logo, { mods = mods.copy(logo = !mods.logo) }, { Text("Super") })
-                OutlinedButton(onClick = { key(KeyData.Escape) }) { Text("Esc") }
-                OutlinedButton(onClick = { key(KeyData.Tab) }) { Text("Tab") }
-                OutlinedButton(onClick = { key(KeyData.Home) }) { Text("Home") }
-                OutlinedButton(onClick = { key(KeyData.End) }) { Text("End") }
-                OutlinedButton(onClick = { key(KeyData.Delete) }) { Text("Del") }
+                PcModifierKeys(keys)
+                PcKey("Esc") { keys.key(KeyData.Escape) }
+                PcKey("Tab") { keys.key(KeyData.Tab) }
+                PcOtherKeys(keys)
             }
-            // Always in view: the arrows (held: repeat), Enter and Backspace.
+            // Always in view: the arrows, Backspace and Enter (held: they repeat).
             Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                RepeatKey("←", Modifier.weight(1f)) { key(KeyData.Left) }
-                RepeatKey("↑", Modifier.weight(1f)) { key(KeyData.Up) }
-                RepeatKey("↓", Modifier.weight(1f)) { key(KeyData.Down) }
-                RepeatKey("→", Modifier.weight(1f)) { key(KeyData.Right) }
-                RepeatKey("⌫", Modifier.weight(1f)) { key(KeyData.Backspace) }
-                RepeatKey("⏎", Modifier.weight(1f)) { key(KeyData.Enter) }
+                val key = Modifier.weight(1f).height(48.dp)
+                PcRepeatKey(keys, "←", KeyData.Left, key)
+                PcRepeatKey(keys, "↑", KeyData.Up, key)
+                PcRepeatKey(keys, "↓", KeyData.Down, key)
+                PcRepeatKey(keys, "→", KeyData.Right, key)
+                PcRepeatKey(keys, "⌫", KeyData.Backspace, key)
+                PcRepeatKey(keys, "⏎", KeyData.Enter, key)
             }
-            KeyCatcher(focus, onText = ::text, onBackspace = { key(KeyData.Backspace) })
+            KeyCatcher(focus, onText = keys::text, onBackspace = { keys.key(KeyData.Backspace) })
         }
     }
 }
@@ -282,41 +266,12 @@ private fun HoldButton(label: String, device: String, button: MouseButtonData, m
     }
 }
 
-/** A key that sends once when touched and repeats while held, like a keyboard's. */
-@Composable
-private fun RepeatKey(label: String, modifier: Modifier, onKey: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    Box(
-        modifier
-            .height(48.dp)
-            .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(12.dp))
-            .pointerInput(label) {
-                awaitEachGesture {
-                    awaitFirstDown()
-                    onKey()
-                    val repeat = scope.launch {
-                        delay(REPEAT_DELAY_MS)
-                        while (true) {
-                            onKey()
-                            delay(REPEAT_MS)
-                        }
-                    }
-                    while (awaitPointerEvent().changes.any { it.pressed }) Unit
-                    repeat.cancel()
-                }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
-    }
-}
-
 /**
  * An invisible text field for the phone's keyboard. It always holds one placeholder character,
  * so typed text shows up as additions and Backspace as the placeholder being deleted.
  */
 @Composable
-private fun KeyCatcher(focus: FocusRequester, onText: (String) -> Unit, onBackspace: () -> Unit) {
+fun KeyCatcher(focus: FocusRequester, onText: (String) -> Unit, onBackspace: () -> Unit) {
     val sentinel = "​"
     var value by remember { mutableStateOf(TextFieldValue(sentinel, TextRange(1))) }
     BasicTextField(

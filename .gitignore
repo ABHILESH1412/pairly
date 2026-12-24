@@ -1,4 +1,4 @@
-# Release output (scripts/release.sh)
+# Release files (built by .github/workflows/release.yml; older releases built them here)
 dist/
 
 # Rust
