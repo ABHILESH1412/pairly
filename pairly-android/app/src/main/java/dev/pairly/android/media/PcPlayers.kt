@@ -6,7 +6,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.VolumeProvider
@@ -38,6 +37,8 @@ object PcPlayers {
     private const val TAG = "PcPlayers"
     private const val NOTIFICATION_ID = 7
     private const val MAX_ART_BYTES = 1024 * 1024
+    /** As large as the lock screen shows it. */
+    private const val ART_SIDE = 512
     private const val ACTION = "dev.pairly.android.media.COMMAND"
     private const val EXTRA_COMMAND = "command"
     private const val VOLUME_DOWN = "volume_down"
@@ -70,7 +71,7 @@ object PcPlayers {
     }
 
     fun artwork(context: Context, key: String, data: ByteArray) {
-        val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return
+        val bitmap = decodePicture(data, ART_SIDE) ?: return
         val app = context.applicationContext
         main.post {
             art[key] = bitmap
@@ -87,7 +88,7 @@ object PcPlayers {
                 conn.readTimeout = 5000
                 conn.inputStream.use { input ->
                     val bytes = input.readNBytesCompat(MAX_ART_BYTES)
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    decodePicture(bytes, ART_SIDE)
                 }
             }.getOrNull()
             main.post {

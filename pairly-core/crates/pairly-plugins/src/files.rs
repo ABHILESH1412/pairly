@@ -7,11 +7,9 @@
 //! the root.
 
 use crate::fileio::AtOffset;
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -19,19 +17,23 @@ use pairly_core::{
     CoreError, DeviceId, Envelope, OutboundPacket, PacketBody, Plugin, PluginCtx, Priority, Result,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::Semaphore;
 use tracing::debug;
 
-use crate::peers::{Peers, lock};
+use crate::peers::{Peers, Requests};
 
 /// Bytes per read or write request.
 pub const CHUNK: u32 = 512 * 1024;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
-/// Reads queue behind each other on slow links (Bluetooth): more time for those.
-const READ_TIMEOUT: Duration = Duration::from_secs(90);
-/// Reads in flight during a download. Each one costs a round trip, which over the internet
-/// relay is about half a second: one at a time would cap a download near 1 MB/s.
-const READS_IN_FLIGHT: usize = 4;
+/// Pieces of a file queue behind each other on slow links (Bluetooth): more time for those.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(90);
+/// Pieces in flight during a download or upload. Each one costs a round trip, which over the
+/// internet relay is about half a second: one at a time would cap it near 1 MB/s.
+const IN_FLIGHT: usize = 4;
+/// Requests from other devices worked on at once (each may hold a [`CHUNK`]), and waiting for
+/// their turn; more are refused.
+const MAX_WORKING: usize = 8;
+const MAX_WAITING: usize = 256;
 const MAX_ENTRIES: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,8 +163,10 @@ type Answer = std::result::Result<FileAnswer, String>;
 pub struct FilesPlugin {
     host: Arc<dyn FilesHost>,
     peers: Peers,
-    next_req: AtomicU64,
-    pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    requests: Requests<Answer>,
+    /// Limits on what other devices ask of this one.
+    working: Arc<Semaphore>,
+    waiting: Arc<Semaphore>,
 }
 
 /// Resolve a peer-supplied relative path inside `root`, refusing anything that escapes it.
@@ -190,6 +194,16 @@ pub fn resolve(root: &Path, rel: &str, must_exist: bool) -> std::result::Result<
         Ok(checked)
     } else {
         Err(format!("not allowed: {rel}"))
+    }
+}
+
+/// Only plain files are read and written: opening a named pipe waits, possibly forever, for
+/// someone at its other end, and devices aren't files to share.
+fn regular(path: &Path) -> std::result::Result<(), String> {
+    if fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        Ok(())
+    } else {
+        Err("not a file".into())
     }
 }
 
@@ -240,7 +254,9 @@ pub fn run(root: &Path, op: FileOp, rules: Rules) -> Answer {
             Ok(FileAnswer::Entries(entries))
         }
         FileOp::Read { path, offset, len } => {
-            let file = File::open(resolve(root, &path, true)?).map_err(err)?;
+            let target = resolve(root, &path, true)?;
+            regular(&target)?;
+            let file = File::open(target).map_err(err)?;
             let mut buf = vec![0u8; len.min(CHUNK) as usize];
             let n = file.read_at(&mut buf, offset).map_err(err)?;
             buf.truncate(n);
@@ -256,6 +272,9 @@ pub fn run(root: &Path, op: FileOp, rules: Rules) -> Answer {
             if target.is_symlink() {
                 // Writing goes through a link: only to somewhere inside the share.
                 target = resolve(root, &path, true)?;
+            }
+            if target.exists() {
+                regular(&target)?;
             }
             let file = fs::OpenOptions::new()
                 .write(true)
@@ -300,35 +319,27 @@ impl FilesPlugin {
         Arc::new(Self {
             host,
             peers: Peers::default(),
-            next_req: AtomicU64::new(1),
-            pending: std::sync::Mutex::default(),
+            requests: Requests::default(),
+            working: Arc::new(Semaphore::new(MAX_WORKING)),
+            waiting: Arc::new(Semaphore::new(MAX_WAITING)),
         })
     }
 
     /// Run `op` on a peer's files.
     pub async fn ask(&self, peer: DeviceId, op: FileOp) -> Result<FileAnswer> {
         let timeout = match op {
-            FileOp::Read { .. } => READ_TIMEOUT,
+            FileOp::Read { .. } | FileOp::Write { .. } => TRANSFER_TIMEOUT,
             _ => ANSWER_TIMEOUT,
         };
-        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        lock(&self.pending).insert(req, tx);
         let priority = match op {
             FileOp::Read { .. } | FileOp::Write { .. } => Priority::Bulk,
             _ => Priority::Interactive,
         };
-        let sent = OutboundPacket::reliable(&FilesRequest { req, op }, priority)
-            .and_then(|p| self.peers.send(peer, p));
-        if let Err(e) = sent {
-            lock(&self.pending).remove(&req);
-            return Err(e);
-        }
-        let answer = tokio::time::timeout(timeout, rx).await;
-        lock(&self.pending).remove(&req);
-        answer
-            .map_err(|_| CoreError::Timeout)?
-            .map_err(|_| CoreError::Closed)?
+        self.requests
+            .ask(&self.peers, peer, timeout, |req| {
+                OutboundPacket::reliable(&FilesRequest { req, op }, priority)
+            })
+            .await?
             .map_err(CoreError::Transport)
     }
 
@@ -374,7 +385,7 @@ impl FilesPlugin {
         let pieces = size.div_ceil(chunk).max(1);
         let mut reads = futures::stream::iter(0..pieces)
             .map(|i| self.read(peer, path, i * chunk, CHUNK))
-            .buffered(READS_IN_FLIGHT);
+            .buffered(IN_FLIGHT);
         let mut done = 0u64;
         let mut more = false;
         while let Some(data) = reads.next().await {
@@ -395,6 +406,52 @@ impl FilesPlugin {
             done += data.len() as u64;
             progress(done);
             more = data.len() as u64 == chunk;
+        }
+        Ok(done)
+    }
+
+    /// Upload `file` (`size` bytes) as `path`, replacing what's there, and hand the bytes that
+    /// arrived so far to `progress`. Several pieces are on their way at once. Returns the size.
+    pub async fn upload(
+        &self,
+        peer: DeviceId,
+        file: Arc<File>,
+        size: u64,
+        path: &str,
+        mut progress: impl FnMut(u64),
+    ) -> Result<u64> {
+        use futures::StreamExt;
+        let chunk = u64::from(CHUNK);
+        let piece = |i: u64| {
+            let file = file.clone();
+            async move {
+                let offset = i * chunk;
+                let len = usize::try_from(size.saturating_sub(offset).min(chunk)).unwrap_or(0);
+                let data = tokio::task::spawn_blocking(move || {
+                    let mut data = vec![0u8; len];
+                    file.read_exact_at(&mut data, offset).map(|()| data)
+                })
+                .await
+                .map_err(|e| CoreError::Transport(e.to_string()))??;
+                let op = FileOp::Write {
+                    path: path.to_owned(),
+                    offset,
+                    data,
+                    create: i == 0,
+                };
+                self.ask(peer, op).await?;
+                Ok::<_, CoreError>(len as u64)
+            }
+        };
+        // The first piece makes the file (or empties the one there): the rest only after it.
+        let mut done = piece(0).await?;
+        progress(done);
+        let mut rest = futures::stream::iter(1..size.div_ceil(chunk))
+            .map(piece)
+            .buffered(IN_FLIGHT);
+        while let Some(len) = rest.next().await {
+            done += len?;
+            progress(done);
         }
         Ok(done)
     }
@@ -423,13 +480,11 @@ impl Plugin for FilesPlugin {
             FilesRequest::TYPE => match packet.body::<FilesRequest>() {
                 Ok(r) => {
                     let (host, ctx) = (self.host.clone(), ctx.clone());
-                    tokio::task::spawn_blocking(move || {
-                        let priority = match r.op {
-                            FileOp::Read { .. } => Priority::Bulk,
-                            _ => Priority::Interactive,
-                        };
-                        let rules = Rules::of(host.as_ref());
-                        let answer = host.root().and_then(|root| run(&root, r.op, rules));
+                    let priority = match r.op {
+                        FileOp::Read { .. } => Priority::Bulk,
+                        _ => Priority::Interactive,
+                    };
+                    let respond = move |ctx: &PluginCtx, answer: Answer| {
                         if let Err(e) = &answer {
                             debug!(error = %e, "file request refused");
                         }
@@ -437,15 +492,29 @@ impl Plugin for FilesPlugin {
                         if let Ok(p) = OutboundPacket::reliable(&response, priority) {
                             let _ = ctx.send(p);
                         }
+                    };
+                    let Ok(waiting) = self.waiting.clone().try_acquire_owned() else {
+                        respond(&ctx, Err("busy: too many requests at once".into()));
+                        return;
+                    };
+                    let working = self.working.clone();
+                    tokio::spawn(async move {
+                        let Ok(_working) = working.acquire_owned().await else {
+                            return;
+                        };
+                        drop(waiting);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let rules = Rules::of(host.as_ref());
+                            respond(&ctx, host.root().and_then(|root| run(&root, r.op, rules)));
+                        })
+                        .await;
                     });
                 }
                 Err(e) => debug!(peer = %ctx.peer(), error = %e, "bad files.request"),
             },
             FilesResponse::TYPE => match packet.body::<FilesResponse>() {
                 Ok(r) => {
-                    if let Some(tx) = lock(&self.pending).remove(&r.req) {
-                        let _ = tx.send(r.answer);
-                    }
+                    self.requests.answer(ctx.peer(), r.req, r.answer);
                 }
                 Err(e) => debug!(peer = %ctx.peer(), error = %e, "bad files.response"),
             },

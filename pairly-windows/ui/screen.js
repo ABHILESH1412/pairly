@@ -12,7 +12,7 @@ const name = params.get("name") || "Phone";
 const pc = params.get("pc") === "1";
 
 const canvas = document.getElementById("video");
-const ctx = canvas.getContext("2d");
+const ctx = canvas.getContext("2d", { alpha: false });
 const statusBox = document.getElementById("status");
 const statusText = document.getElementById("status-text");
 

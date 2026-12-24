@@ -84,8 +84,23 @@ fn newer(candidate: &str, current: &str) -> bool {
     matches!((parse_version(candidate), parse_version(current)), (Some(a), Some(b)) if a > b)
 }
 
-/// Whether `data` carries a valid signature by the release key.
-fn verify(data: &[u8], signature: &str, key: &str) -> Result<(), String> {
+/// What a release's Linux downloads are signed as (`scripts/ci/publish.sh`).
+fn signed_as(version: &str) -> String {
+    format!("Pairly {version} for Linux")
+}
+
+/// Whether `data` is `version`'s, signed by the release key: an older release's file is signed
+/// too, and mustn't pass for a newer one.
+fn verify_release(data: &[u8], signature: &str, version: &str) -> Result<(), String> {
+    if verify(data, signature, PUBLIC_KEY)? == signed_as(version) {
+        Ok(())
+    } else {
+        Err("the download is signed for another version: not installed".into())
+    }
+}
+
+/// Check that `data` carries a valid signature by `key`. Returns the comment signed with it.
+fn verify(data: &[u8], signature: &str, key: &str) -> Result<String, String> {
     let key = minisign_verify::PublicKey::from_base64(
         key.lines()
             .find(|l| !l.starts_with("untrusted comment:") && !l.trim().is_empty())
@@ -96,7 +111,8 @@ fn verify(data: &[u8], signature: &str, key: &str) -> Result<(), String> {
     let signature =
         minisign_verify::Signature::decode(signature).map_err(|e| format!("bad signature: {e}"))?;
     key.verify(data, &signature, false)
-        .map_err(|_| "the download's signature doesn't match: not installed".to_owned())
+        .map_err(|_| "the download's signature doesn't match: not installed".to_owned())?;
+    Ok(signature.trusted_comment().to_owned())
 }
 
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
@@ -319,7 +335,7 @@ impl Updater {
                 let bundle = format!("pairly-{version_owned}-linux-x86_64");
                 let archive = asset_url(&version_owned, &format!("{bundle}.tar.gz"));
                 let signature = asset_url(&version_owned, &format!("{bundle}.tar.gz.minisig"));
-                install_bundle(&dir, &bundle, &archive, &signature, &prefix)
+                install_bundle(&dir, &version_owned, &bundle, &archive, &signature, &prefix)
             }
             Target::Flatpak { user } => install_flatpak(&dir, &version_owned, user),
         })
@@ -347,6 +363,7 @@ impl Updater {
 /// Download, verify, unpack and install a bundle under `prefix`.
 fn install_bundle(
     dir: &Path,
+    version: &str,
     bundle: &str,
     archive_url: &str,
     signature_url: &str,
@@ -363,7 +380,7 @@ fn install_bundle(
     })?;
     let signature = String::from_utf8(signature).map_err(|e| e.to_string())?;
     let archive = curl(&[archive_url])?;
-    verify(&archive, &signature, PUBLIC_KEY)?;
+    verify_release(&archive, &signature, version)?;
     let file = dir.join(format!("{bundle}.tar.gz"));
     std::fs::write(&file, &archive).map_err(|e| e.to_string())?;
     let ok = Command::new("tar")
@@ -416,7 +433,7 @@ fn install_flatpak(dir: &Path, version: &str, user: bool) -> Result<(), String> 
     })?;
     let signature = String::from_utf8(signature).map_err(|e| e.to_string())?;
     let bundle = curl(&[&asset_url(version, &name)])?;
-    verify(&bundle, &signature, PUBLIC_KEY)?;
+    verify_release(&bundle, &signature, version)?;
     // In the app's own folder under ~/.var, which the PC's Flatpak can read.
     let file = dir.join(&name);
     std::fs::write(&file, &bundle).map_err(|e| e.to_string())?;
@@ -482,8 +499,25 @@ mod tests {
 
     #[test]
     fn signatures_are_checked() {
-        assert_eq!(verify(b"pairly update test\n", TEST_SIG, TEST_KEY), Ok(()));
+        let comment = verify(b"pairly update test\n", TEST_SIG, TEST_KEY).unwrap();
+        assert_eq!(comment, "timestamp:0\tfile:update-test.txt\thashed");
         assert!(verify(b"pairly update tesT\n", TEST_SIG, TEST_KEY).is_err());
         assert!(verify(b"pairly update test\n", TEST_SIG, PUBLIC_KEY).is_err());
+        // The signed comment can't be changed to another version's.
+        let renamed = TEST_SIG.replace("timestamp:0", "timestamp:1");
+        assert!(verify(b"pairly update test\n", &renamed, TEST_KEY).is_err());
+    }
+
+    #[test]
+    fn releases_are_signed_as_expected() {
+        assert_eq!(signed_as("1.2.3"), "Pairly 1.2.3 for Linux");
+        // What signs them must say the same, or no installed copy would update.
+        let script = include_str!("../../../../scripts/ci/publish.sh");
+        let signs = "\"Pairly $version for Linux\"";
+        assert_eq!(
+            script.matches(signs).count(),
+            2,
+            "the bundle and the Flatpak"
+        );
     }
 }

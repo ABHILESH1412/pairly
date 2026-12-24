@@ -547,6 +547,10 @@ fn on_inbound(shared: &Shared, env: Envelope, generation: u64) -> Option<Envelop
         }
         Keepalive::TYPE => {
             let t = env.body::<Keepalive>().ok()?.t;
+            // A peer that asks without reading the answers doesn't get to pile them up here.
+            if st.queues[Priority::Control as usize].len() >= MAX_QUEUED_UNRELIABLE {
+                return None;
+            }
             let reply = st.control(&KeepaliveAck { t })?;
             st.queues[Priority::Control as usize].push_back(reply);
             drop(st);

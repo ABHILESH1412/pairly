@@ -1,9 +1,7 @@
 //! Contacts: a PC asks a phone for its contacts (names and numbers), to look them up, text them
 //! or call them through the phone.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,10 +9,9 @@ use pairly_core::{
     CoreError, DeviceId, Envelope, OutboundPacket, PacketBody, Plugin, PluginCtx, Priority, Result,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
 use tracing::debug;
 
-use crate::peers::{Peers, lock};
+use crate::peers::{Peers, Requests};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_CONTACTS: usize = 5000;
@@ -56,8 +53,7 @@ type Answer = std::result::Result<Vec<Contact>, String>;
 pub struct ContactsPlugin {
     host: Arc<dyn ContactsHost>,
     peers: Peers,
-    next_req: AtomicU64,
-    pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    requests: Requests<Answer>,
 }
 
 impl ContactsPlugin {
@@ -65,27 +61,18 @@ impl ContactsPlugin {
         Arc::new(Self {
             host,
             peers: Peers::default(),
-            next_req: AtomicU64::new(1),
-            pending: std::sync::Mutex::default(),
+            requests: Requests::default(),
         })
     }
 
     /// A phone's contacts, sorted by name.
     pub async fn fetch(&self, peer: DeviceId) -> Result<Vec<Contact>> {
-        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        lock(&self.pending).insert(req, tx);
-        let sent = OutboundPacket::reliable(&ContactsRequest { req }, Priority::Interactive)
-            .and_then(|p| self.peers.send(peer, p));
-        if let Err(e) = sent {
-            lock(&self.pending).remove(&req);
-            return Err(e);
-        }
-        let answer = tokio::time::timeout(ANSWER_TIMEOUT, rx).await;
-        lock(&self.pending).remove(&req);
-        let mut list = answer
-            .map_err(|_| CoreError::Timeout)?
-            .map_err(|_| CoreError::Closed)?
+        let mut list = self
+            .requests
+            .ask(&self.peers, peer, ANSWER_TIMEOUT, |req| {
+                OutboundPacket::reliable(&ContactsRequest { req }, Priority::Interactive)
+            })
+            .await?
             .map_err(CoreError::Transport)?;
         list.sort_by_key(|c| c.name.to_lowercase());
         Ok(list)
@@ -134,9 +121,7 @@ impl Plugin for ContactsPlugin {
             },
             ContactsResponse::TYPE => match packet.body::<ContactsResponse>() {
                 Ok(r) => {
-                    if let Some(tx) = lock(&self.pending).remove(&r.req) {
-                        let _ = tx.send(r.contacts);
-                    }
+                    self.requests.answer(ctx.peer(), r.req, r.contacts);
                 }
                 Err(e) => debug!(peer = %ctx.peer(), error = %e, "bad contacts.response"),
             },

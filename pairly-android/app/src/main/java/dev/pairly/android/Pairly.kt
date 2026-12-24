@@ -47,6 +47,7 @@ import dev.pairly.core.ffi.ModifiersData
 import dev.pairly.core.ffi.MouseButtonData
 import dev.pairly.android.media.PcPlayers
 import dev.pairly.android.media.PhoneMedia
+import dev.pairly.android.media.decodePicture
 import dev.pairly.android.notifications.MirroredNotifications
 import dev.pairly.android.notifications.PhoneNotifications
 import dev.pairly.android.camera.PhoneCamera
@@ -92,6 +93,8 @@ data class UiState(
  */
 object Pairly {
     private const val MAX_CLIPBOARD_IMAGE = 32 * 1024 * 1024
+    /** Larger pictures are halved until they fit (a 50-megapixel photo is 8160 wide). */
+    private const val MAX_CLIPBOARD_SIDE = 8192
 
     private const val TAG = "Pairly"
     private const val LAN_PORT: UShort = 47100u
@@ -499,7 +502,7 @@ object Pairly {
         val png = if (resolver.getType(uri) == "image/png") {
             bytes
         } else {
-            val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val bitmap = decodePicture(bytes, MAX_CLIPBOARD_SIDE)
                 ?: error("not an image this phone can read")
             java.io.ByteArrayOutputStream().also { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
                 .toByteArray()

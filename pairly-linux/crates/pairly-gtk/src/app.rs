@@ -176,6 +176,12 @@ fn link_name(link: &str) -> &str {
     }
 }
 
+/// Whether version `a` ("1.2.3") is later than `b`.
+fn newer(a: &str, b: &str) -> bool {
+    let parts = |v: &str| -> Option<Vec<u32>> { v.split('.').map(|p| p.parse().ok()).collect() };
+    matches!((parts(a), parts(b)), (Some(a), Some(b)) if a > b)
+}
+
 fn status_text(d: &Device) -> String {
     match (d.paired, d.is_connected()) {
         (false, _) => "Available to pair".to_owned(),
@@ -922,7 +928,7 @@ impl Component for App {
                 let check = daemon.clone();
                 sender.oneshot_command(async move {
                     match check.update_status().await {
-                        Ok((version, ..)) if version != crate::settings::VERSION => {
+                        Ok((version, ..)) if newer(&version, crate::settings::VERSION) => {
                             Cmd::NewVersion(version)
                         }
                         _ => Cmd::Done,
@@ -953,7 +959,13 @@ impl Component for App {
                     .is_some_and(|id| self.device(id).is_some());
                 if !known {
                     // Show something useful instead of an empty page: the first paired device.
-                    self.selected = self.devices.iter().find(|d| d.paired).map(|d| d.id.clone());
+                    // One that's here, if any.
+                    self.selected = self
+                        .devices
+                        .iter()
+                        .filter(|d| d.paired)
+                        .min_by_key(|d| !d.is_connected())
+                        .map(|d| d.id.clone());
                 }
             }
             Cmd::Changed => {
@@ -1987,16 +1999,12 @@ fn status_pill(d: &Device, short: bool) -> gtk::Box {
 /// banner with a drawn device. Shapes and spacing here; colours in [`LIGHT`] and [`DARK`].
 const CSS: &str = "
 .status-pill { padding: 4px 12px; border-radius: 999px; font-weight: bold; font-size: smaller; }
-.status-pill .status-dot { min-width: 8px; min-height: 8px; border-radius: 999px; }
+.status-pill .status-dot { min-width: 8px; min-height: 8px; border-radius: 999px; background: currentColor; }
 .status-pill.connected { background: alpha(@success_color, 0.15); color: @success_color; }
-.status-pill.connected .status-dot { background: @success_color; }
 .status-pill.offline { background: alpha(@error_color, 0.15); color: @error_color; }
-.status-pill.offline .status-dot { background: @error_color; }
 .status-pill.available { background: alpha(@accent_color, 0.15); color: @accent_color; }
-.status-pill.available .status-dot { background: @accent_color; }
 .status-pill.compact { padding: 2px 8px; }
 .status-pill.paused { background: alpha(@warning_color, 0.18); color: @warning_color; }
-.status-pill.paused .status-dot { background: @warning_color; }
 .pause-toggle { min-width: 44px; min-height: 44px; }
 .device-banner { border-radius: 26px; padding: 22px 28px; }
 .device-art-level { font-weight: bold; font-size: 13px; }

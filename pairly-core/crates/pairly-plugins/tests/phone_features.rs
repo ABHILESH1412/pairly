@@ -31,6 +31,7 @@ enum Call {
     Done(bool, String),
     Pointer(f32, f32),
     Button(MouseButton),
+    Released(MouseButton),
     Key(Option<String>, Option<SpecialKey>, bool),
     Laser(LaserAction, f32, f32),
 }
@@ -175,6 +176,9 @@ impl InputHost for Host {
         self.call(Call::Pointer(m.dx, m.dy));
     }
     fn button(&self, _: &PeerInfo, b: PointerButton) {
+        if b.action == ButtonAction::Release {
+            return self.call(Call::Released(b.button));
+        }
         self.call(Call::Button(b.button));
     }
     fn key(&self, _: &PeerInfo, k: &KeyInput) {
@@ -407,4 +411,20 @@ async fn calls_texts_commands_and_input() {
         .laser(pc_id, laser(LaserAction::Hide, 0.0, 0.0))
         .unwrap();
     assert_eq!(pc.next().await, Call::Laser(LaserAction::Hide, 0.0, 0.0));
+
+    // Gone in the middle of a drag: the PC lets go of the button.
+    for action in [
+        ButtonAction::Press,
+        ButtonAction::Release,
+        ButtonAction::Press,
+    ] {
+        let button = MouseButton::Left;
+        let press = PointerButton { button, action };
+        phone.input.button(pc_id, press).unwrap();
+    }
+    assert_eq!(pc.next().await, Call::Button(MouseButton::Left));
+    assert_eq!(pc.next().await, Call::Released(MouseButton::Left));
+    assert_eq!(pc.next().await, Call::Button(MouseButton::Left));
+    phone.node.shutdown().await;
+    assert_eq!(pc.next().await, Call::Released(MouseButton::Left));
 }

@@ -180,6 +180,7 @@ async fn main() -> Result<()> {
         })
         .join("pairly");
     private_dir(&cache_dir);
+    pairly_plugins::share::forget_old_files(&[cache_dir.join("art"), cache_dir.join("mms")]);
     let (media_host, media_events) = media::LinuxMedia::new(cache_dir.clone());
     let (telephony_host, call_events) = telephony::LinuxTelephony::new();
     let (sms_host, sms_events) = sms::LinuxSms::new();

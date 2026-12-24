@@ -14,8 +14,7 @@
     <string name="action_cancel">Cancel</string>
     <string name="action_done">Done</string>
     <string name="status_offline">Offline</string>
-    <string name="status_connected">Connected · %1$s</string>
-    <string name="status_connected_rtt">Connected · %1$s · %2$d ms</string>
+    <string name="status_link_rtt">%1$s · %2$d ms</string>
     <string name="link_lan">Local network</string>
     <string name="link_bluetooth">Bluetooth</string>
     <string name="link_relay">Internet</string>

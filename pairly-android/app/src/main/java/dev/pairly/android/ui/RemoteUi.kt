@@ -66,6 +66,7 @@ import dev.pairly.core.ffi.KeyData
 import dev.pairly.core.ffi.ModifiersData
 import dev.pairly.core.ffi.MouseButtonData
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -73,12 +74,17 @@ import kotlin.math.abs
 private const val SENSITIVITY = 1.4f
 private const val SCROLL_SCALE = 0.6f
 private const val TAP_MS = 250L
-private const val FRAME_MS = 16L
+/** At most one movement packet this often. */
+private const val SEND_EVERY_MS = 8L
 /** After a tap, how long a new touch turns into a drag (as laptop touchpads do). */
 private const val DRAG_WINDOW_MS = 200L
 
-/** Accumulates finger movement and sends it once per frame. */
+/**
+ * Sends finger movement: at once when the finger starts moving, then what gathered every
+ * [SEND_EVERY_MS]. Nothing runs while nothing moves.
+ */
 private class Mover(private val device: String) {
+    private val moved = Channel<Unit>(Channel.CONFLATED)
     private var dx = 0f
     private var dy = 0f
     private var sx = 0f
@@ -90,6 +96,7 @@ private class Mover(private val device: String) {
         val speed = 1f + minOf(d.getDistance() / 25f, 2f)
         dx += d.x * SENSITIVITY * speed
         dy += d.y * SENSITIVITY * speed
+        moved.trySend(Unit)
     }
 
     @Synchronized
@@ -97,6 +104,14 @@ private class Mover(private val device: String) {
         // Natural scrolling, like a laptop touchpad.
         sx -= d.x * SCROLL_SCALE
         sy -= d.y * SCROLL_SCALE
+        moved.trySend(Unit)
+    }
+
+    suspend fun run() {
+        for (move in moved) {
+            flush()
+            delay(SEND_EVERY_MS)
+        }
     }
 
     fun flush() {
@@ -114,12 +129,7 @@ private class Mover(private val device: String) {
 fun RemoteInputScreen(device: Device, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     val mover = remember(device.id) { Mover(device.id) }
-    LaunchedEffect(mover) {
-        while (true) {
-            delay(FRAME_MS)
-            mover.flush()
-        }
-    }
+    LaunchedEffect(mover) { mover.run() }
     val keys = rememberPcKeys(device.id)
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -196,41 +206,48 @@ private fun Touchpad(mover: Mover, device: String, modifier: Modifier) {
                         pendingClick[0] = null
                         Pairly.inputButton(device, MouseButtonData.LEFT, ButtonActionData.PRESS)
                     }
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val pressed = event.changes.filter { it.pressed }
-                        if (pressed.isEmpty()) {
-                            val tap = travel < slop && event.changes.first().uptimeMillis - start < TAP_MS * fingers
-                            when {
-                                dragging -> {
-                                    // Movement first, so the drag ends where the finger did.
-                                    mover.flush()
-                                    Pairly.inputButton(device, MouseButtonData.LEFT, ButtonActionData.RELEASE)
-                                    // Tap, tap without moving: that was a double-click.
-                                    if (tap) Pairly.inputButton(device, MouseButtonData.LEFT, ButtonActionData.CLICK)
-                                }
-                                tap && fingers == 1 -> {
-                                    pendingClick[0] = scope.launch {
-                                        delay(DRAG_WINDOW_MS)
-                                        Pairly.inputButton(device, MouseButtonData.LEFT, ButtonActionData.CLICK)
+                    var holding = dragging
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) {
+                                val tap = travel < slop && event.changes.first().uptimeMillis - start < TAP_MS * fingers
+                                when {
+                                    dragging -> {
+                                        holding = false
+                                        // Movement first, so the drag ends where the finger did.
+                                        mover.flush()
+                                        Pairly.inputButton(device, MouseButtonData.LEFT, ButtonActionData.RELEASE)
+                                        // Tap, tap without moving: that was a double-click.
+                                        if (tap) Pairly.inputButton(device, MouseButtonData.LEFT, ButtonActionData.CLICK)
+                                    }
+                                    tap && fingers == 1 -> {
+                                        pendingClick[0] = scope.launch {
+                                            delay(DRAG_WINDOW_MS)
+                                            Pairly.inputButton(device, MouseButtonData.LEFT, ButtonActionData.CLICK)
+                                        }
+                                    }
+                                    tap -> {
+                                        val button = if (fingers == 2) MouseButtonData.RIGHT else MouseButtonData.MIDDLE
+                                        Pairly.inputButton(device, button, ButtonActionData.CLICK)
                                     }
                                 }
-                                tap -> {
-                                    val button = if (fingers == 2) MouseButtonData.RIGHT else MouseButtonData.MIDDLE
-                                    Pairly.inputButton(device, button, ButtonActionData.CLICK)
-                                }
+                                break
                             }
-                            break
+                            fingers = maxOf(fingers, pressed.size)
+                            val delta = pressed
+                                .map { it.positionChange() }
+                                .fold(Offset.Zero) { a, b -> a + b } / pressed.size.toFloat()
+                            travel += abs(delta.x) + abs(delta.y)
+                            if (travel >= slop) {
+                                if (pressed.size == 1 && fingers == 1) mover.move(delta) else if (pressed.size >= 2) mover.scroll(delta)
+                            }
+                            event.changes.forEach { it.consume() }
                         }
-                        fingers = maxOf(fingers, pressed.size)
-                        val delta = pressed
-                            .map { it.positionChange() }
-                            .fold(Offset.Zero) { a, b -> a + b } / pressed.size.toFloat()
-                        travel += abs(delta.x) + abs(delta.y)
-                        if (travel >= slop) {
-                            if (pressed.size == 1 && fingers == 1) mover.move(delta) else if (pressed.size >= 2) mover.scroll(delta)
-                        }
-                        event.changes.forEach { it.consume() }
+                    } finally {
+                        // This page closed in the middle of a drag.
+                        if (holding) Pairly.inputButton(device, MouseButtonData.LEFT, ButtonActionData.RELEASE)
                     }
                 }
             },
@@ -256,8 +273,12 @@ private fun HoldButton(label: String, device: String, button: MouseButtonData, m
                 awaitEachGesture {
                     awaitFirstDown()
                     Pairly.inputButton(device, button, ButtonActionData.PRESS)
-                    while (awaitPointerEvent().changes.any { it.pressed }) Unit
-                    Pairly.inputButton(device, button, ButtonActionData.RELEASE)
+                    // Let go too when this page closes under the finger.
+                    try {
+                        while (awaitPointerEvent().changes.any { it.pressed }) { /* still held */ }
+                    } finally {
+                        Pairly.inputButton(device, button, ButtonActionData.RELEASE)
+                    }
                 }
             },
         contentAlignment = Alignment.Center,
@@ -306,9 +327,12 @@ private fun PointerButton(laser: LaserPointer, modifier: Modifier) {
                     awaitFirstDown()
                     held = true
                     laser.start()
-                    while (awaitPointerEvent().changes.any { it.pressed }) Unit
-                    held = false
-                    laser.stop()
+                    try {
+                        while (awaitPointerEvent().changes.any { it.pressed }) { /* still held */ }
+                    } finally {
+                        held = false
+                        laser.stop()
+                    }
                 }
             },
         contentAlignment = Alignment.Center,

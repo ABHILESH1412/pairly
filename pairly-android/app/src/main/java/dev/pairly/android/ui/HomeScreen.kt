@@ -7,6 +7,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.PowerSettingsNew
@@ -514,9 +516,9 @@ internal fun status(device: Device): String {
     )
     val rtt = device.rttMs
     return if (rtt != null) {
-        stringResource(R.string.status_connected_rtt, linkName, rtt.toInt())
+        stringResource(R.string.status_link_rtt, linkName, rtt.toInt())
     } else {
-        stringResource(R.string.status_connected, linkName)
+        linkName
     }
 }
 
@@ -617,6 +619,8 @@ data class PhoneFeatures(
 
 @Composable
 private fun PhoneFeaturesCard(f: PhoneFeatures) {
+    // The card's own colour shows through.
+    val onCard = ListItemDefaults.colors(containerColor = Color.Transparent)
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(vertical = 8.dp)) {
             if (!f.calls) {
@@ -624,6 +628,7 @@ private fun PhoneFeaturesCard(f: PhoneFeatures) {
                     headlineContent = { Text(stringResource(R.string.feature_calls)) },
                     supportingContent = { Text(stringResource(R.string.feature_calls_body)) },
                     trailingContent = { FilledTonalButton(onClick = f.onAllowCalls) { Text(stringResource(R.string.feature_allow)) } },
+                    colors = onCard,
                 )
             }
             if (!f.files) {
@@ -631,6 +636,7 @@ private fun PhoneFeaturesCard(f: PhoneFeatures) {
                     headlineContent = { Text(stringResource(R.string.feature_files)) },
                     supportingContent = { Text(stringResource(R.string.feature_files_body)) },
                     trailingContent = { FilledTonalButton(onClick = f.onAllowFiles) { Text(stringResource(R.string.feature_allow)) } },
+                    colors = onCard,
                 )
             }
             if (!f.control) {
@@ -638,6 +644,7 @@ private fun PhoneFeaturesCard(f: PhoneFeatures) {
                     headlineContent = { Text(stringResource(R.string.feature_control)) },
                     supportingContent = { Text(stringResource(R.string.feature_control_body)) },
                     trailingContent = { FilledTonalButton(onClick = f.onAllowControl) { Text(stringResource(R.string.feature_allow)) } },
+                    colors = onCard,
                 )
             }
             if (!f.texts) {
@@ -645,6 +652,7 @@ private fun PhoneFeaturesCard(f: PhoneFeatures) {
                     headlineContent = { Text(stringResource(R.string.feature_texts)) },
                     supportingContent = { Text(stringResource(R.string.feature_texts_body)) },
                     trailingContent = { FilledTonalButton(onClick = f.onAllowTexts) { Text(stringResource(R.string.feature_allow)) } },
+                    colors = onCard,
                 )
             }
         }
@@ -676,11 +684,12 @@ private fun CommandsDialog(device: Device, commands: List<CommandData>, onDismis
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.commands_title, device.name)) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 commands.forEach { c ->
                     ListItem(
                         headlineContent = { Text(c.name) },
                         modifier = Modifier.clickable { confirm = c },
+                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     )
                 }
             }

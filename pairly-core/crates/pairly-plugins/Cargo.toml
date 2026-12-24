@@ -23,5 +23,6 @@ ring.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "process"] }
 
 [dev-dependencies]
+pairly-crypto.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tempfile.workspace = true

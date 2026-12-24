@@ -59,4 +59,6 @@ unwrap_used = "warn"
 # No LTO: it barely matters for a desktop app, and linking three GTK/zbus/QUIC binaries with
 # LTO in parallel needs several GB of RAM.
 [profile.release]
-strip = "debuginfo"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -54,6 +54,11 @@ android {
             } else {
                 signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             }
+            // Phones are arm64 (x86_64 is only for emulators, in debug builds). Without this,
+            // libraries bring their code for every kind of processor.
+            ndk {
+                abiFilters += providers.gradleProperty("pairly.abis").getOrElse("arm64-v8a").split(",")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

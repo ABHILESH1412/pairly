@@ -1,9 +1,7 @@
 //! Power: a PC asks a phone to lock its screen, or to power off or restart, and hears whether
 //! that worked (a phone may need a permission first).
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,10 +10,9 @@ use pairly_core::{
     Priority, Result,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
 use tracing::debug;
 
-use crate::peers::{Peers, lock};
+use crate::peers::{Peers, Requests};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -59,8 +56,7 @@ type Answer = std::result::Result<(), String>;
 pub struct PowerPlugin {
     host: Arc<dyn PowerHost>,
     peers: Peers,
-    next_req: AtomicU64,
-    pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    requests: Requests<Answer>,
 }
 
 impl PowerPlugin {
@@ -68,27 +64,17 @@ impl PowerPlugin {
         Arc::new(Self {
             host,
             peers: Peers::default(),
-            next_req: AtomicU64::new(1),
-            pending: std::sync::Mutex::default(),
+            requests: Requests::default(),
         })
     }
 
     /// Ask `peer` to lock, power off or restart; resolves once it has (or couldn't).
     pub async fn request(&self, peer: DeviceId, action: PowerAction) -> Result<()> {
-        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        lock(&self.pending).insert(req, tx);
-        let sent = OutboundPacket::reliable(&PowerRequest { req, action }, Priority::Control)
-            .and_then(|p| self.peers.send(peer, p));
-        if let Err(e) = sent {
-            lock(&self.pending).remove(&req);
-            return Err(e);
-        }
-        let answer = tokio::time::timeout(ANSWER_TIMEOUT, rx).await;
-        lock(&self.pending).remove(&req);
-        answer
-            .map_err(|_| CoreError::Timeout)?
-            .map_err(|_| CoreError::Closed)?
+        self.requests
+            .ask(&self.peers, peer, ANSWER_TIMEOUT, |req| {
+                OutboundPacket::reliable(&PowerRequest { req, action }, Priority::Control)
+            })
+            .await?
             .map_err(CoreError::Transport)
     }
 }
@@ -128,9 +114,7 @@ impl Plugin for PowerPlugin {
             },
             PowerResponse::TYPE => match packet.body::<PowerResponse>() {
                 Ok(r) => {
-                    if let Some(tx) = lock(&self.pending).remove(&r.req) {
-                        let _ = tx.send(r.result);
-                    }
+                    self.requests.answer(ctx.peer(), r.req, r.result);
                 }
                 Err(e) => debug!(peer = %ctx.peer(), error = %e, "bad power.response"),
             },

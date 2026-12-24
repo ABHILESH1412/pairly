@@ -742,10 +742,7 @@ impl Inner {
         remote: Option<String>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<()> {
-        let ch = channel::accept(stream, transport, &self.identity, &Policy(self)).await;
-        // Authenticated (or failed): no longer a half-open connection.
-        drop(permit);
-        let mut ch = ch?;
+        let mut ch = channel::accept(stream, transport, &self.identity, &Policy(self)).await?;
         // A QR code pairs exactly once: the first completed handshake consumes it.
         if ch.info.kind == HandshakeKind::PairPsk && self.lock().qr.take().is_none() {
             return Err(CoreError::PairingDisabled);
@@ -753,6 +750,8 @@ impl Inner {
         match ch.info.kind {
             HandshakeKind::Reconnect => {
                 let peer = self.exchange_identity(&mut ch).await?;
+                // It proved its key live: no longer a stranger's half-open connection.
+                drop(permit);
                 // A paired device dialed us over Bluetooth: now we can dial it back (phones
                 // can't tell us their address themselves). Only once it proved its key live: a
                 // replayed first handshake message completes the responder's side of IK, but
@@ -769,7 +768,9 @@ impl Inner {
                 }
                 self.attach(ch, peer).await
             }
-            HandshakeKind::Pair | HandshakeKind::PairPsk => self.run_pairing(ch).await,
+            HandshakeKind::Pair | HandshakeKind::PairPsk => {
+                self.run_pairing(ch, Some(permit)).await
+            }
         }
     }
 
@@ -907,7 +908,7 @@ impl Inner {
         }
         let inner = self.clone();
         self.spawn(async move {
-            let _ = inner.run_pairing(ch).await;
+            let _ = inner.run_pairing(ch, None).await;
         });
         Ok(())
     }
@@ -967,11 +968,20 @@ impl Inner {
         if ch.info.remote != invite.public_key {
             return Err(CoreError::Violation("a different device answered"));
         }
-        self.run_pairing(ch).await
+        self.run_pairing(ch, None).await
     }
 
-    async fn run_pairing(self: &Arc<Self>, mut ch: Channel) -> Result<()> {
+    /// `permit`: an incoming connection's place among those not known yet, given up once the
+    /// user is asked (prompts have their own limit).
+    async fn run_pairing(
+        self: &Arc<Self>,
+        mut ch: Channel,
+        mut permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
         let id = ch.peer_id();
+        // Whether the user knows of this pairing: a stranger's connection that ends before
+        // anything was shown isn't worth telling them about.
+        let mut shown = ch.initiator || ch.info.kind == HandshakeKind::PairPsk;
         let result = async {
             let peer = self.exchange_identity(&mut ch).await?;
             let sas = tokio::time::timeout(HANDSHAKE_TIMEOUT, pairing::exchange(&mut ch))
@@ -993,6 +1003,8 @@ impl Inner {
                 }
                 st.pairings.insert(id, tx);
             }
+            drop(permit.take());
+            shown = true;
             self.emit(NodeEvent::PairingRequested {
                 id,
                 name: peer.name.clone(),
@@ -1021,10 +1033,12 @@ impl Inner {
         let (peer, sas) = match result {
             Ok(ok) => ok,
             Err(e) => {
-                self.emit(NodeEvent::PairingFailed {
-                    id,
-                    reason: e.to_string(),
-                });
+                if shown {
+                    self.emit(NodeEvent::PairingFailed {
+                        id,
+                        reason: e.to_string(),
+                    });
+                }
                 return Err(e);
             }
         };

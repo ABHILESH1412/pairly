@@ -33,6 +33,24 @@ pub const SETUP_HINT: &str = "Set up the virtual camera once (see Pairly's READM
 struct Feed {
     tx: SyncSender<Vec<u8>>,
     child: Child,
+    /// It missed a frame: the next ones can't be decoded until a key frame.
+    skipping: bool,
+}
+
+/// Let the helper finish without holding up whoever closed it, and end it if it doesn't.
+fn close(feed: Feed) {
+    let Feed { tx, mut child, .. } = feed;
+    drop(tx);
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
 }
 
 #[derive(Default)]
@@ -130,9 +148,8 @@ impl Webcam {
     }
 
     fn end(&self, peer: DeviceId) {
-        if let Some(mut feed) = self.feeds().remove(&peer) {
-            drop(feed.tx);
-            let _ = feed.child.wait();
+        if let Some(feed) = self.feeds().remove(&peer) {
+            close(feed);
         }
     }
 
@@ -154,8 +171,14 @@ impl Webcam {
         let mut size = width.to_be_bytes().to_vec();
         size.extend_from_slice(&height.to_be_bytes());
         let _ = tx.send(message(STARTED, &size));
-        if let Some(mut old) = self.feeds().insert(from.id, Feed { tx, child }) {
+        let feed = Feed {
+            tx,
+            child,
+            skipping: false,
+        };
+        if let Some(mut old) = self.feeds().insert(from.id, feed) {
             let _ = old.child.kill();
+            close(old);
         }
         info!(device = %from.id, camera = %device.display(), "the phone's camera is this PC's webcam");
         Ok(())
@@ -189,19 +212,29 @@ impl CameraHost for Webcam {
     }
 
     fn camera_frame(&self, from: &PeerInfo, frame: ScreenFrame) {
-        let tx = match self.feeds().get(&from.id) {
-            Some(feed) => feed.tx.clone(),
-            None => return,
+        let mut feeds = self.feeds();
+        let Some(feed) = feeds.get_mut(&from.id) else {
+            return;
         };
+        let needed = frame.key || frame.config;
+        if feed.skipping && !needed {
+            return;
+        }
         let mut payload = Vec::with_capacity(1 + frame.data.len());
-        payload.push(u8::from(frame.key || frame.config));
+        payload.push(u8::from(needed));
         payload.extend_from_slice(&frame.data);
         let msg = message(FRAME, &payload);
-        // Codec setup and key frames must get through; others may be dropped.
-        if let Err(TrySendError::Full(msg)) = tx.try_send(msg)
-            && (frame.key || frame.config)
-        {
-            let _ = tx.send(msg);
+        match feed.tx.try_send(msg) {
+            Ok(()) if frame.key => feed.skipping = false,
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            // Codec setup must get through. After a lost picture, wait for one that decoding
+            // can start from: those in between would only show as garbage.
+            Err(TrySendError::Full(msg)) if frame.config => {
+                let tx = feed.tx.clone();
+                drop(feeds);
+                let _ = tx.send(msg);
+            }
+            Err(TrySendError::Full(_)) => feed.skipping = true,
         }
     }
 

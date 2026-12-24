@@ -76,6 +76,7 @@ input, textarea { font: inherit; color: var(--text); }
 
 .bar { display: flex; align-items: center; gap: 8px; padding: 10px 12px; min-height: 52px; }
 .bar .title { flex: 1; text-align: center; font-weight: 600; display: flex; flex-direction: column; }
+.bar .title, .bar .title small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bar .title small { font-weight: 400; color: var(--muted); font-size: 12px; }
 .bar-spacer { width: 36px; }
 button.icon {
@@ -96,7 +97,8 @@ button.icon:hover { background: var(--line); }
   width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; flex: none;
   background: var(--purple-bg); color: var(--purple-fg); font-size: 18px;
 }
-.device-row .name { font-weight: 600; }
+.device-row .grow { flex: 1; min-width: 0; }
+.device-row .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-row .sub { font-size: 12px; }
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; }
 .on .dot { background: var(--green); } .on { color: var(--green); }
@@ -129,7 +131,7 @@ button.icon:hover { background: var(--line); }
   display: flex; align-items: center; gap: 24px; padding: 22px 28px; border-radius: 26px;
   background: var(--banner); color: var(--banner-text);
 }
-.banner h1 { margin: 0 0 10px; font-size: 26px; }
+.banner h1 { margin: 0 0 10px; font-size: 26px; overflow-wrap: anywhere; }
 .banner .text { flex: 1; min-width: 0; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .tag {
@@ -199,7 +201,7 @@ button.icon:hover { background: var(--line); }
 .code { font-family: Consolas, monospace; font-size: 34px; font-weight: 700; text-align: center; letter-spacing: 4px; }
 
 .toasts { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 20; }
-.toast { background: var(--text); color: var(--bg); padding: 10px 18px; border-radius: 999px; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
+.toast { max-width: min(560px, calc(100vw - 32px)); overflow-wrap: anywhere; background: var(--text); color: var(--bg); padding: 10px 18px; border-radius: 22px; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
 
 .dropping .page-inner { outline: 2px dashed var(--accent); outline-offset: 6px; border-radius: 26px; }
 
@@ -290,6 +292,16 @@ button.icon.big:hover { filter: brightness(1.08); background: var(--accent); }
 .file-icon { font-size: 22px; width: 28px; text-align: center; }
 #f-progress progress { width: 100%; }
 
+/* Where the keyboard is. */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.dialog:focus { outline: none; }
+
+/* Windows' "Animation effects" is off. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
 @media (max-width: 640px) {
   .sidebar { position: absolute; z-index: 5; height: 100%; }
   .page { padding: 8px 14px 24px; }
@@ -297,5 +309,7 @@ button.icon.big:hover { filter: brightness(1.08); background: var(--accent); }
   .list-pane.narrow-hide { display: none; }
   .list-pane:not(.narrow-hide) + .thread-pane { display: none; }
   .narrow-only { display: grid !important; }
+  .toolbar { flex-wrap: wrap; }
+  .toolbar .crumbs { order: -1; flex-basis: 100%; }
   .player .row { flex-wrap: wrap; }
 }

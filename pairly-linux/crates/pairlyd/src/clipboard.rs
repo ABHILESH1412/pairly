@@ -80,10 +80,16 @@ fn copy(mime: Option<&str>, data: &[u8]) {
         .spawn();
     match spawned {
         Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(data);
-            }
-            std::thread::spawn(move || child.wait());
+            // On its own thread: an image can be 32 MB, and everything else (input, calls)
+            // would wait for wl-copy to take it.
+            let data = data.to_vec();
+            std::thread::spawn(move || {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&data);
+                }
+                drop(data);
+                child.wait()
+            });
         }
         Err(e) => warn!(error = %e, "wl-copy failed (is wl-clipboard installed?)"),
     }

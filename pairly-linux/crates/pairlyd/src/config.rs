@@ -225,6 +225,7 @@ impl Config {
         if let Some(a) = &relay {
             a.parse::<pairly_transport_relay::Relay>()
                 .with_context(|| format!("[relay] address in {}", path.display()))?;
+            protect(&path);
         }
         Ok(Self {
             relay,
@@ -319,9 +320,36 @@ fn edit(path: &Path, section: Option<&str>, key: &str, value: Option<toml::Value
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let tmp = path.with_extension("toml.new");
-    std::fs::write(&tmp, out).with_context(|| format!("writing {}", tmp.display()))?;
+    write_private(&tmp, &out).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
+}
+
+/// The file holds the relay's access token: only for its owner to read.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Made anew, so the mode applies.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+/// Close a config file others can read (made by hand, or by an older Pairly) when it holds the
+/// relay's access token.
+fn protect(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let open = std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
+    if open && let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::warn!(file = %path.display(), error = %e, "other users can read the relay's token");
+    }
 }
 
 fn edited(text: &str, section: Option<&str>, key: &str, value: Option<toml::Value>) -> Vec<String> {
@@ -478,6 +506,25 @@ mod tests {
         let file = read(&path);
         assert_eq!(file.name.as_deref(), Some("Third"));
         assert_eq!(file.lan.port, Some(1));
+    }
+
+    #[test]
+    fn a_file_with_the_relay_token_is_only_for_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[relay]\naddress = \"wss://tok@relay.example.com\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Config::load(Some(&path)).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_name(&path, "Desk").unwrap();
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[test]

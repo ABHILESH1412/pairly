@@ -33,15 +33,6 @@ pub fn control(target: Option<(isize, Sink)>) {
     let _ = on;
 }
 
-/// Control mode is on for `window`.
-pub fn is_on_for(window: isize) -> bool {
-    TARGET
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|t| t.window == window)
-}
-
 /// A key (by Windows virtual-key code) as a special key or the text it stands for.
 fn key_of(vk: u32) -> Option<(Option<SpecialKey>, Option<String>)> {
     let special = |k| Some((Some(k), None));

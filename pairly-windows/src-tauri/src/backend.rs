@@ -192,6 +192,7 @@ impl Backend {
     pub fn new(app: AppHandle, data_dir: PathBuf, downloads: PathBuf) -> Arc<Self> {
         let settings = Settings::load(&data_dir);
         let cache_dir = data_dir.join("cache");
+        pairly_plugins::share::forget_old_files(&[cache_dir.join("mms")]);
         let (commands, runs) = Commands::load(&data_dir);
         let data_dir_for_apps = data_dir.clone();
         let this = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {

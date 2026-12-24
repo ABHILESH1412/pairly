@@ -11,9 +11,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -23,6 +26,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -81,9 +85,9 @@ class ShareActivity : ComponentActivity() {
                 IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
             else -> return null
         }.filter {
-            // Not file:// paths: opened as Pairly, another app could point one at Pairly's own
-            // private files.
-            it.scheme == ContentResolver.SCHEME_CONTENT
+            // Not file:// paths, nor Pairly's own provider: opened as Pairly, another app could
+            // point one at Pairly's private files.
+            it.scheme == ContentResolver.SCHEME_CONTENT && it.authority != "$packageName.files"
         }
         if (streams.isNotEmpty()) return Payload.Files(streams)
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()
@@ -113,7 +117,7 @@ private fun ShareDialog(payload: Payload, onPick: (Device) -> Unit, onDismiss: (
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 when {
                     state.self == null || sending -> {
                         Text(stringResource(R.string.starting))
@@ -133,6 +137,7 @@ private fun ShareDialog(payload: Payload, onPick: (Device) -> Unit, onDismiss: (
                                 sending = true
                                 onPick(device)
                             },
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                         )
                     }
                 }

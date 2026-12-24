@@ -97,7 +97,9 @@ todo = "warn"
 unwrap_used = "warn"
 
 [profile.release]
-strip = "debuginfo"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 # The video encoder is far too slow unoptimised, even while developing.
 [profile.dev.package.openh264-sys2]

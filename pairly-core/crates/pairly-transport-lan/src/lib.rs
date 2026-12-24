@@ -17,7 +17,7 @@ use pairly_core::transport::{
     Advertisement, BoxDuplex, PeerCandidate, Transport, TransportEvent, TransportKind,
 };
 use pairly_core::{CoreError, DeviceId, PROTOCOL_VERSION, Result};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::AbortHandle;
 use tracing::{debug, info, warn};
 
@@ -212,13 +212,31 @@ impl Transport for LanTransport {
     }
 }
 
+/// Inbound QUIC handshakes at once; more are refused.
+const MAX_HANDSHAKES: usize = 32;
+/// With this many under way, new ones first have to show that they receive at the address they
+/// send from (one more round trip), so a flood with made-up addresses costs next to nothing.
+const BUSY_HANDSHAKES: usize = 8;
+
 async fn accept_loop(endpoint: QuicEndpoint, events: mpsc::Sender<TransportEvent>) {
+    let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     loop {
         let Some(incoming) = endpoint.accept().await else {
             return;
         };
+        let busy = MAX_HANDSHAKES - handshakes.available_permits() >= BUSY_HANDSHAKES;
+        if busy && !incoming.remote_address_validated() {
+            let _ = incoming.retry();
+            continue;
+        }
+        let Ok(handshake) = handshakes.clone().try_acquire_owned() else {
+            debug!("too many connections at once; refusing one");
+            incoming.refuse();
+            continue;
+        };
         let events = events.clone();
         tokio::spawn(async move {
+            let _handshake = handshake;
             match quic::accept_stream(incoming).await {
                 Ok(stream) => {
                     let _ = events
@@ -234,6 +252,10 @@ async fn accept_loop(endpoint: QuicEndpoint, events: mpsc::Sender<TransportEvent
         });
     }
 }
+
+/// Announced services remembered at once, and addresses of each.
+const MAX_KNOWN: usize = 1024;
+const MAX_KNOWN_ADDRESSES: usize = 64;
 
 fn spawn_browse(
     browse: mdns_sd::Receiver<ServiceEvent>,
@@ -256,7 +278,14 @@ fn spawn_browse(
                         svc.get_addresses().iter().map(|a| a.to_ip_addr()).collect();
                     addrs.retain(usable);
                     addrs.sort_by_key(IpAddr::is_ipv6); // prefer IPv4
-                    let list = known.entry(svc.fullname.clone()).or_default();
+                    // Anyone on the network can announce any number of devices: past the
+                    // limit they're still reported, only not remembered for their goodbye.
+                    let mut unremembered = Vec::new();
+                    let list = if known.len() < MAX_KNOWN || known.contains_key(&svc.fullname) {
+                        known.entry(svc.fullname.clone()).or_default()
+                    } else {
+                        &mut unremembered
+                    };
                     for ip in addrs {
                         let c = PeerCandidate {
                             transport: TransportKind::Lan,
@@ -264,7 +293,7 @@ fn spawn_browse(
                             device_id: Some(device_id),
                             name: name.clone(),
                         };
-                        if !list.contains(&c) {
+                        if !list.contains(&c) && list.len() < MAX_KNOWN_ADDRESSES {
                             list.push(c.clone());
                         }
                         // Re-sent on every resolve: "seen again" is how the node notices a

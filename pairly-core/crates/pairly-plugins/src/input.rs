@@ -3,7 +3,8 @@
 //! Pointer motion is unreliable (a lost delta doesn't matter and must never queue up behind a
 //! reconnect); buttons and keys are reliable so a click is never lost or repeated.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pairly_core::{
@@ -12,7 +13,7 @@ use pairly_core::{
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use crate::peers::Peers;
+use crate::peers::{Peers, lock};
 
 /// Relative pointer movement and scrolling, in (scaled) pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -135,6 +136,8 @@ pub trait InputHost: Send + Sync + 'static {
 pub struct InputPlugin {
     host: Arc<dyn InputHost>,
     peers: Peers,
+    /// Buttons each peer holds down here, let go for it if it leaves.
+    held: Mutex<HashMap<DeviceId, Vec<MouseButton>>>,
 }
 
 impl InputPlugin {
@@ -142,6 +145,7 @@ impl InputPlugin {
         Arc::new(Self {
             host,
             peers: Peers::default(),
+            held: Mutex::default(),
         })
     }
 
@@ -226,7 +230,16 @@ impl Plugin for InputPlugin {
                 Err(e) => debug!(peer = %from.id, error = %e, "bad input.pointer"),
             },
             PointerButton::TYPE => match packet.body::<PointerButton>() {
-                Ok(b) => self.host.button(&from, b),
+                Ok(b) => {
+                    let mut held = lock(&self.held);
+                    let buttons = held.entry(from.id).or_default();
+                    buttons.retain(|h| *h != b.button);
+                    if b.action == ButtonAction::Press {
+                        buttons.push(b.button);
+                    }
+                    drop(held);
+                    self.host.button(&from, b);
+                }
                 Err(e) => debug!(peer = %from.id, error = %e, "bad input.button"),
             },
             KeyInput::TYPE => match packet.body::<KeyInput>() {
@@ -254,5 +267,15 @@ impl Plugin for InputPlugin {
 
     async fn on_disconnected(&self, peer: DeviceId) {
         self.peers.remove(peer);
+        // Gone in the middle of a drag: its release won't come.
+        let held = lock(&self.held).remove(&peer).unwrap_or_default();
+        let from = PeerInfo {
+            id: peer,
+            name: String::new(),
+        };
+        for button in held {
+            let action = ButtonAction::Release;
+            self.host.button(&from, PointerButton { button, action });
+        }
     }
 }

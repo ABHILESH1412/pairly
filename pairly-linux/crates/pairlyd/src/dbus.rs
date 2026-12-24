@@ -515,42 +515,40 @@ impl DaemonIface {
         remote_dir: &str,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        use pairly_plugins::files::{CHUNK, FileOp};
-        use std::os::unix::fs::FileExt;
         let peer = parse_id(id)?;
         let local = std::path::Path::new(local_path);
-        let file = std::fs::File::open(local).map_err(failed)?;
-        let size = file.metadata().map_err(failed)?.len();
+        let meta = std::fs::metadata(local).map_err(failed)?;
         let name = local
             .file_name()
+            .filter(|_| meta.is_file())
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| fdo::Error::InvalidArgs("not a file".into()))?;
+        let file = std::sync::Arc::new(std::fs::File::open(local).map_err(failed)?);
+        let size = meta.len();
         let remote = if remote_dir.trim_matches('/').is_empty() {
             name
         } else {
             format!("{}/{name}", remote_dir.trim_matches('/'))
         };
-        let mut offset = 0u64;
-        loop {
-            let mut buf = vec![0u8; CHUNK as usize];
-            let n = file.read_at(&mut buf, offset).map_err(failed)?;
-            buf.truncate(n);
-            if n == 0 && offset > 0 {
-                break;
+        // Progress signals at most every 1/4 s, sent from here (the upload runs on).
+        let (tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let upload = self
+            .features
+            .files
+            .upload(peer, file, size, &remote, |done| {
+                let _ = tx.send(done);
+            });
+        tokio::pin!(upload);
+        let done = loop {
+            tokio::select! {
+                result = &mut upload => break result.map_err(failed)?,
+                () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                    let done = *rx.borrow_and_update();
+                    let _ = Self::files_progress(&emitter, id, &remote, done, size).await;
+                }
             }
-            let op = FileOp::Write {
-                path: remote.clone(),
-                offset,
-                data: buf,
-                create: offset == 0,
-            };
-            self.features.files.ask(peer, op).await.map_err(failed)?;
-            offset += n as u64;
-            let _ = Self::files_progress(&emitter, id, &remote, offset, size).await;
-            if n == 0 {
-                break;
-            }
-        }
+        };
+        let _ = Self::files_progress(&emitter, id, &remote, done, size).await;
         Ok(())
     }
 

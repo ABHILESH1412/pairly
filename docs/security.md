@@ -77,14 +77,23 @@ against the code.
     identity exchange proves the key live.
 
 **Denial of service (fixed in this review)**
-- At most **16 inbound connections** may be in their unauthenticated handshake at once; more
-  are dropped unanswered. Each handshake times out after 10 s.
+- At most **16 inbound connections** may be unproven at once; more are dropped unanswered. A
+  connection counts until the other side has proved its key live (reconnecting) or the user is
+  asked (pairing). Each step times out after 10 s.
+- On the LAN, at most **32 QUIC handshakes** run at once. From 8 on, new ones must first show
+  that they receive at the address they send from, so made-up addresses cost next to nothing.
+- The relay counts connections per address (per /64 for IPv6), and past the 4th wants the same
+  proof, so nobody can use up another address's share.
+- At most 8 file requests from other devices run at once, with 256 waiting. Only plain files are
+  opened: a named pipe would wait forever.
 - At most **3 pairing prompts** wait at once.
 - After an incoming request is declined or ignored, new ones are refused for **10 s**. This is
   per node, because an attacker can mint new device IDs at will.
 - **Outgoing queues are bounded:**
   - at most 512 unreliable packets per priority, after which new ones are dropped;
   - at most 4,096 reliable packets awaiting acks, after which the send fails with "backlog".
+- An answer (files, texts, contacts, power) counts only from the device that was asked. Another
+  paired device can't pass its own off as that one's.
 - Inbound packets are read only as fast as the plugins consume them (a bounded 256-event
   channel per peer), so a fast sender can't grow memory.
 

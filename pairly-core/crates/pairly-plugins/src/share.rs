@@ -34,6 +34,9 @@ use crate::peers::{Peers, lock};
 pub const CHUNK_SIZE: usize = 63 * 1024;
 /// How far the sender may run ahead of what the receiver has confirmed.
 const WINDOW: u64 = 8 * 1024 * 1024;
+/// Chunks received and waiting for the disk: two windows (the second for a restart overlapping
+/// what was on its way), and some room. A sender that ignores the window can't fill the memory.
+const MAX_UNWRITTEN: usize = 2 * (WINDOW as usize / CHUNK_SIZE) + 40;
 /// The receiver confirms progress this often.
 const PROGRESS_EVERY: u64 = 1024 * 1024;
 /// Hosts hear about progress at most this often (state changes are reported right away).
@@ -192,6 +195,33 @@ pub fn is_web_url(text: &str) -> bool {
         && !t.chars().any(char::is_whitespace)
 }
 
+/// Delete files older than a month from these cache folders (album covers, pictures from
+/// texts), in the background. What's still wanted is simply fetched again.
+pub fn forget_old_files(folders: &[std::path::PathBuf]) {
+    let folders = folders.to_vec();
+    std::thread::spawn(move || {
+        for folder in folders {
+            forget_older_than(&folder, Duration::from_secs(30 * 24 * 3600));
+        }
+    });
+}
+
+fn forget_older_than(folder: &std::path::Path, keep: Duration) {
+    let Ok(files) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for file in files.flatten() {
+        let old = file.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > keep))
+        });
+        if old {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
 /// Make a peer-supplied name safe to create in a downloads folder.
 pub fn safe_file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -262,7 +292,7 @@ struct Incoming {
     remote: u64,
     info: Mutex<Transfer>,
     /// Feeds the writer thread once accepted.
-    writer: Mutex<Option<std_mpsc::Sender<Write>>>,
+    writer: Mutex<Option<std_mpsc::SyncSender<Write>>>,
 }
 
 enum Write {
@@ -393,7 +423,7 @@ impl SharePlugin {
             info.clone()
         };
         file.set_len(0)?;
-        let (tx, rx) = std_mpsc::channel();
+        let (tx, rx) = std_mpsc::sync_channel(MAX_UNWRITTEN);
         *lock(&t.writer) = Some(tx);
         let shared = self.shared.clone();
         let thread = t.clone();
@@ -868,7 +898,8 @@ impl SharePlugin {
                 if let Some((_, t)) = shared.incoming(peer, chunk.transfer)
                     && let Some(writer) = lock(&t.writer).as_ref()
                 {
-                    let _ = writer.send(Write::Chunk(chunk.offset, chunk.data));
+                    // Never full with a sender that keeps to the window.
+                    let _ = writer.try_send(Write::Chunk(chunk.offset, chunk.data));
                 }
             }
             ShareProgress::TYPE => {
@@ -884,7 +915,7 @@ impl SharePlugin {
                 match shared.incoming(peer, done.transfer) {
                     Some((_, t)) => {
                         if let Some(writer) = lock(&t.writer).as_ref() {
-                            let _ = writer.send(Write::Done(done.sha256));
+                            let _ = writer.try_send(Write::Done(done.sha256));
                         }
                     }
                     None => shared.send_cancel(peer, done.transfer, "unknown transfer"),
@@ -922,6 +953,18 @@ impl SharePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_cache_files_go_and_new_ones_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        std::fs::write(&new, "x").unwrap();
+        let made = std::fs::File::create(&old).unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+        made.set_modified(long_ago).unwrap();
+        forget_older_than(dir.path(), Duration::from_secs(3600));
+        assert!(!old.exists() && new.exists());
+    }
 
     #[test]
     fn file_names_are_made_safe() {

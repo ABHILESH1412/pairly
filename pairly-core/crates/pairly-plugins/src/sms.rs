@@ -6,9 +6,7 @@
 //! Picture and group messages (MMS) carry their participants and attachments; attachment
 //! bytes are fetched separately, in chunks.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,10 +15,9 @@ use pairly_core::{
     Priority, Result,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
 use tracing::debug;
 
-use crate::peers::{Peers, lock};
+use crate::peers::{Peers, Requests};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_CONVERSATIONS: usize = 200;
@@ -215,8 +212,7 @@ pub trait SmsHost: Send + Sync + 'static {
 pub struct SmsPlugin {
     host: Arc<dyn SmsHost>,
     peers: Peers,
-    next_req: AtomicU64,
-    pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<SmsAnswer>>>,
+    requests: Requests<SmsAnswer>,
 }
 
 impl SmsPlugin {
@@ -224,26 +220,16 @@ impl SmsPlugin {
         Arc::new(Self {
             host,
             peers: Peers::default(),
-            next_req: AtomicU64::new(1),
-            pending: std::sync::Mutex::default(),
+            requests: Requests::default(),
         })
     }
 
     async fn ask(&self, peer: DeviceId, query: SmsQuery) -> Result<SmsAnswer> {
-        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        lock(&self.pending).insert(req, tx);
-        let sent = OutboundPacket::reliable(&SmsRequest { req, query }, Priority::Interactive)
-            .and_then(|p| self.peers.send(peer, p));
-        if let Err(e) = sent {
-            lock(&self.pending).remove(&req);
-            return Err(e);
-        }
-        let answer = tokio::time::timeout(ANSWER_TIMEOUT, rx).await;
-        lock(&self.pending).remove(&req);
-        answer
-            .map_err(|_| CoreError::Timeout)?
-            .map_err(|_| CoreError::Closed)
+        self.requests
+            .ask(&self.peers, peer, ANSWER_TIMEOUT, |req| {
+                OutboundPacket::reliable(&SmsRequest { req, query }, Priority::Interactive)
+            })
+            .await
     }
 
     /// A phone's conversations, newest first.
@@ -419,9 +405,7 @@ impl Plugin for SmsPlugin {
             },
             SmsResponse::TYPE => match packet.body::<SmsResponse>() {
                 Ok(r) => {
-                    if let Some(tx) = lock(&self.pending).remove(&r.req) {
-                        let _ = tx.send(r.answer);
-                    }
+                    self.requests.answer(ctx.peer(), r.req, r.answer);
                 }
                 Err(e) => debug!(%peer, error = %e, "bad sms.response"),
             },

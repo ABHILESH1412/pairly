@@ -23,7 +23,7 @@ android {
 /**
  * Builds ../pairly-core's pairly-ffi with cargo-ndk and generates its Kotlin bindings with
  * UniFFI (scripts/build-rust.sh). ABIs: -Ppairly.abis=arm64-v8a,armeabi-v7a,x86_64
- * (default: arm64-v8a,x86_64).
+ * (default: arm64-v8a, and x86_64 too in debug builds, for the emulator).
  */
 abstract class BuildRust : DefaultTask() {
     @get:InputFiles
@@ -81,7 +81,8 @@ androidComponents {
                     include("Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml", "crates/*/uniffi.toml", "crates/*/src/**")
                 },
             )
-            abis.set(providers.gradleProperty("pairly.abis").orElse("arm64-v8a,x86_64"))
+            val default = if (variant.buildType == "release") "arm64-v8a" else "arm64-v8a,x86_64"
+            abis.set(providers.gradleProperty("pairly.abis").orElse(default))
             coreDir.set(pairlyCoreDir)
             script.set(rootProject.layout.projectDirectory.file("scripts/build-rust.sh"))
             sdkDir.set(sdkComponents.sdkDirectory)

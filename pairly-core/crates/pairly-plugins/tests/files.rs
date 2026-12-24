@@ -133,3 +133,72 @@ async fn browse_and_download_a_shared_folder() {
     pc.shutdown().await;
     phone.shutdown().await;
 }
+
+/// A phone sharing `root`, changes allowed.
+struct Open(PathBuf);
+
+impl FilesHost for Open {
+    fn root(&self) -> Result<PathBuf, String> {
+        Ok(self.0.clone())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_files_of_any_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = MemoryNetwork::new();
+    let (phone, _) = start(&net, "phone", Arc::new(Open(dir.path().to_path_buf()))).await;
+    let (pc, files) = start(&net, "pc", Arc::new(Nothing)).await;
+    pair(&pc, &phone).await;
+
+    let chunk = CHUNK as usize;
+    // Largest first: the smaller ones then replace it and must leave nothing of it behind.
+    for len in [9 * chunk + 777, 2 * chunk, chunk, 5, 0] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 249) as u8).collect();
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), &data).unwrap();
+        let file = Arc::new(std::fs::File::open(source.path()).unwrap());
+        let mut last = 0;
+        let sent = files
+            .upload(phone.device_id(), file, len as u64, "up.bin", |done| {
+                assert!(done >= last, "progress never goes back");
+                last = done;
+            })
+            .await
+            .unwrap();
+        assert_eq!((sent, last), (len as u64, len as u64));
+        let got = std::fs::read(dir.path().join("up.bin")).unwrap();
+        assert!(got == data, "{len} bytes arrive as they were");
+    }
+
+    pc.shutdown().await;
+    phone.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn named_pipes_are_refused_not_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let net = MemoryNetwork::new();
+    let (phone, _) = start(&net, "phone", Arc::new(Open(dir.path().to_path_buf()))).await;
+    let (pc, files) = start(&net, "pc", Arc::new(Nothing)).await;
+    pair(&pc, &phone).await;
+
+    let write = FileOp::Write {
+        path: "pipe".into(),
+        offset: 0,
+        data: b"x".to_vec(),
+        create: true,
+    };
+    let quick = Duration::from_secs(5);
+    let read = tokio::time::timeout(quick, files.read(phone.device_id(), "pipe", 0, 10)).await;
+    assert!(read.expect("answered at once").is_err());
+    let write = tokio::time::timeout(quick, files.ask(phone.device_id(), write)).await;
+    assert!(write.expect("answered at once").is_err());
+
+    pc.shutdown().await;
+    phone.shutdown().await;
+}

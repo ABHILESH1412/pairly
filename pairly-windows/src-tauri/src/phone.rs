@@ -1,11 +1,12 @@
 //! What the window does with a phone: its texts, contacts and calls, and its files.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use pairly_plugins::contacts::Contact;
-use pairly_plugins::files::{CHUNK, Entry, FileOp};
+use pairly_plugins::files::{Entry, FileOp};
 use pairly_plugins::sms::{ATTACHMENT_CHUNK, Conversation, Message, OutgoingAttachment};
 use pairly_plugins::telephony::CallAction;
 use serde::Serialize;
@@ -224,7 +225,7 @@ impl Backend {
             if !local.is_file() {
                 continue;
             }
-            let mut file = std::fs::File::open(local)?;
+            let file = std::fs::File::open(local)?;
             let size = file.metadata()?.len();
             let name = local
                 .file_name()
@@ -236,27 +237,11 @@ impl Backend {
             } else {
                 format!("{dir}/{name}")
             };
-            let mut offset = 0u64;
-            loop {
-                let mut buf = vec![0u8; CHUNK as usize];
-                let n = read_full(&mut file, &mut buf)?;
-                buf.truncate(n);
-                if n == 0 && offset > 0 {
-                    break;
-                }
-                let op = FileOp::Write {
-                    path: remote.clone(),
-                    offset,
-                    data: buf,
-                    create: offset == 0,
-                };
-                files.ask(peer, op).await?;
-                offset += n as u64;
-                self.files_progress(id, &remote, offset, size, true);
-                if n == 0 {
-                    break;
-                }
-            }
+            files
+                .upload(peer, Arc::new(file), size, &remote, |done| {
+                    self.files_progress(id, &remote, done, size, true);
+                })
+                .await?;
             sent += 1;
         }
         Ok(sent)
@@ -293,18 +278,6 @@ impl Backend {
             },
         );
     }
-}
-
-/// Fill `buf` as far as the file goes.
-fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match file.read(&mut buf[n..])? {
-            0 => break,
-            got => n += got,
-        }
-    }
-    Ok(n)
 }
 
 /// MIME type for a file to send in a picture message.

@@ -26,6 +26,15 @@ function toast(text) {
   setTimeout(() => t.remove(), 3500);
 }
 
+/** Fill `el`, unless it shows this already: redrawing for nothing would lose the keyboard's
+ *  place, what's being typed and running animations. Returns whether it drew. */
+function fill(el, html) {
+  if (el.drawn === html) return false;
+  el.innerHTML = html;
+  el.drawn = html;
+  return true;
+}
+
 /** Run a command; errors become a toast. */
 async function run(cmd, args, done) {
   try {
@@ -34,6 +43,9 @@ async function run(cmd, args, done) {
     return r;
   } catch (e) {
     toast(String(e));
+    // A switch that was flipped for this goes back to how things are.
+    if (!Views[view]) $("page").drawn = null;
+    render();
   }
 }
 
@@ -118,12 +130,12 @@ function renderSidebar() {
     const here = d.id === selected && view !== "settings" && view !== "commands";
     return `<button class="device-row ${here ? "selected" : ""}" data-id="${d.id}">
       <span class="avatar">${icon}</span>
-      <span><div class="name">${esc(d.name)}</div><div class="sub">${status}</div></span></button>`;
+      <span class="grow"><div class="name">${esc(d.name)}</div><div class="sub">${status}</div></span></button>`;
   };
-  list.innerHTML =
+  const drew = fill(list,
     (paired.length ? `<div class="section">Your devices</div>${paired.map(row).join("")}` : "") +
-    (nearby.length ? `<div class="section">Nearby</div>${nearby.map(row).join("")}` : "");
-  list.querySelectorAll(".device-row").forEach((b) => b.addEventListener("click", () => {
+    (nearby.length ? `<div class="section">Nearby</div>${nearby.map(row).join("")}` : ""));
+  if (drew) list.querySelectorAll(".device-row").forEach((b) => b.addEventListener("click", () => {
     const changed = selected !== b.dataset.id;
     selected = b.dataset.id;
     // Stay on the same kind of page for the other phone, when it has one.
@@ -177,10 +189,12 @@ function castCard(d) {
 
 // Artwork fetched from the backend: "device|key" → URL (or "" while asking).
 const artCache = new Map();
+const MAX_ART = 60;
 function artFor(device, key) {
   if (!key) return null;
   const k = `${device}|${key}`;
   if (!artCache.has(k)) {
+    if (artCache.size >= MAX_ART) artCache.delete(artCache.keys().next().value);
     artCache.set(k, "");
     invoke("artwork", { id: device, key }).then((url) => {
       if (url) { artCache.set(k, url); render(); } else artCache.delete(k);
@@ -315,7 +329,7 @@ function settingsPage() {
     unsupported: u.detail,
   }[u.state] ?? `Version ${state.version}`;
   const seg = (v, label) => `<button class="${s.theme === v ? "on" : ""}" data-theme-choice="${v}">${label}</button>`;
-  const sw = (key, on, enabled = true) => `<label class="switch"><input type="checkbox" data-option="${key}" ${on ? "checked" : ""} ${enabled ? "" : "disabled"}><span></span></label>`;
+  const sw = (key, on, enabled = true, label = key.replaceAll("_", " ")) => `<label class="switch"><input type="checkbox" data-option="${key}" aria-label="${esc(label)}" ${on ? "checked" : ""} ${enabled ? "" : "disabled"}><span></span></label>`;
   const row = (title, sub, control) => `<div class="row"><div class="grow"><b>${title}</b>${sub ? `<div class="sub">${sub}</div>` : ""}</div>${control}</div>`;
   const bt = state.bluetooth;
   const btText = bt === "on" ? "On: bonded phones can connect without a network"
@@ -389,13 +403,30 @@ async function loadNotificationApps() {
 
 // ----- dialogs -------------------------------------------------------------------------------
 
+// What had the keyboard before a dialog opened.
+let focusBefore = null;
 function openDialog(html) {
-  $("dialog").innerHTML = html;
+  const box = $("dialog");
+  delete box.dataset.code;
+  delete box.dataset.device;
+  const opening = $("modal").hidden;
+  if (opening) focusBefore = document.activeElement;
   $("modal").hidden = false;
+  // The page behind can't be reached with Tab. The dialog gets the keyboard, not its buttons:
+  // a key pressed just as it opened mustn't answer it.
+  $("app").inert = true;
+  if (fill(box, html) || opening) box.focus();
 }
 function closeDialog() {
+  const box = $("dialog");
   $("modal").hidden = true;
-  $("dialog").innerHTML = "";
+  $("app").inert = false;
+  box.innerHTML = "";
+  box.drawn = null;
+  delete box.dataset.code;
+  delete box.dataset.device;
+  if (focusBefore?.isConnected) focusBefore.focus();
+  focusBefore = null;
 }
 
 let qrOpen = false;
@@ -417,15 +448,21 @@ function renderPairing() {
 
 function renderCodePrompt() {
   const p = state.pairing;
-  if (!p) return;
+  const shown = $("dialog").dataset;
+  if (!p) {
+    // Cancelled there, or it took too long: nothing to answer any more.
+    if (shown.code) closeDialog();
+    return;
+  }
   qrOpen = false;
-  if ($("dialog").dataset.code === p.code) return;
+  if (shown.code === p.code && shown.device === p.id) return;
   openDialog(`<h2>Pair with ${esc(p.name)}?</h2>
     <p>Check that ${esc(p.name)} shows the same code:</p>
     <div class="code">${esc(p.code)}</div>
     <div class="actions"><button class="btn" data-confirm="no">Cancel</button>
       <button class="btn primary" data-confirm="yes">Codes match</button></div>`);
   $("dialog").dataset.code = p.code;
+  $("dialog").dataset.device = p.id;
 }
 
 // ----- drawing -------------------------------------------------------------------------------
@@ -436,6 +473,11 @@ let mounted = null; // which view is in the page now: "messages:<id>" and the li
  *  the regular redraws; `force` draws it afresh. */
 function render(force = false) {
   if (!state) return;
+  // Not under a button or slider being pressed: the click would be lost.
+  if (!force && pressed) {
+    redrawAfterPress = true;
+    return;
+  }
   applyTheme();
   renderSidebar();
   const d = state.devices.find((x) => x.id === selected) ??
@@ -450,6 +492,7 @@ function render(force = false) {
     if (force || mounted !== key) {
       mounted = key;
       page.innerHTML = "";
+      page.drawn = null;
       sub.mount(page, d);
     } else {
       sub.update?.(d);
@@ -461,24 +504,23 @@ function render(force = false) {
     const active = document.activeElement;
     const keep = active && active.id && page.contains(active) && /^(INPUT|TEXTAREA)$/.test(active.tagName)
       ? { id: active.id, value: active.value, start: active.selectionStart, end: active.selectionEnd } : null;
-    // Don't redraw under a slider being dragged.
-    if (!force && dragging) return;
     const scroll = page.scrollTop;
     if (view === "settings") {
       $("page-title").textContent = "Settings";
-      page.innerHTML = settingsPage();
-      run("autostart", {}).then((on) => { const a = $("autostart"); if (a) a.checked = !!on; });
+      if (fill(page, settingsPage())) {
+        invoke("autostart", {}).then((on) => { const a = $("autostart"); if (a) a.checked = !!on; }).catch(() => {});
+      }
     } else if (d && state.settings.enabled) {
       $("page-title").textContent = d.name;
-      page.innerHTML = devicePage(d);
+      fill(page, devicePage(d));
     } else {
       $("page-title").textContent = "Pairly";
-      page.innerHTML = emptyPage();
+      fill(page, emptyPage());
     }
     page.scrollTop = scroll;
     if (keep) {
       const field = $(keep.id);
-      if (field) {
+      if (field && field !== document.activeElement) {
         field.value = keep.value;
         field.focus();
         try { field.setSelectionRange(keep.start, keep.end); } catch { /* not a text field */ }
@@ -486,13 +528,24 @@ function render(force = false) {
     }
   }
   $("back-button").hidden = !sub;
-  if (state.pairing) renderCodePrompt();
-  else if (qrOpen) renderPairing();
+  renderCodePrompt();
+  if (!state.pairing && qrOpen) renderPairing();
 }
 
-let dragging = false;
-document.addEventListener("pointerdown", (e) => { if (e.target.matches?.("input[type=range]")) dragging = true; });
-document.addEventListener("pointerup", () => { dragging = false; });
+let pressed = false, redrawAfterPress = false;
+function released() {
+  pressed = false;
+  // After the click this press ends in.
+  setTimeout(() => {
+    if (!redrawAfterPress || pressed) return;
+    redrawAfterPress = false;
+    render();
+  });
+}
+document.addEventListener("pointerdown", () => { pressed = true; });
+document.addEventListener("pointerup", released);
+document.addEventListener("pointercancel", released);
+window.addEventListener("blur", released);
 
 // Positions of playing music move on by themselves.
 setInterval(() => {
@@ -502,7 +555,7 @@ setInterval(() => {
     const label = document.querySelector(`[data-pos="${CSS.escape(p.id)}"]`);
     if (label) label.textContent = clock(position(d, p));
     const bar = document.querySelector(`[data-seek="${CSS.escape(p.id)}"]`);
-    if (bar && !dragging) bar.value = position(d, p);
+    if (bar && !pressed) bar.value = position(d, p);
   }
 }, 1000);
 
@@ -582,10 +635,13 @@ document.addEventListener("click", async (e) => {
   if (t.dataset.transfer) return run("cancel_transfer", { id: Number(t.dataset.transfer) });
   if (t.dataset.pair) return run("pair", { id: t.dataset.pair });
   if (t.dataset.confirm) {
-    const p = state.pairing;
+    // The device whose code was on screen, whatever asked since.
+    const id = $("dialog").dataset.device;
     closeDialog();
-    $("dialog").dataset.code = "";
-    if (p) await run("confirm_pair", { id: p.id, accept: t.dataset.confirm === "yes" });
+    if (id) {
+      if (state.pairing?.id === id) state.pairing = null;
+      await run("confirm_pair", { id, accept: t.dataset.confirm === "yes" });
+    }
     return;
   }
   if (t.dataset.power && d) {
@@ -633,11 +689,9 @@ document.addEventListener("change", (e) => {
     return run("set_app_muted", { app: t.dataset.app, muted: !t.checked }).then(loadNotificationApps);
   }
   if (t.dataset.seek && d) {
-    dragging = false;
     return run("media_control", { id: d.id, player: t.dataset.seek, action: "set_position", value: Number(t.value) });
   }
   if (t.dataset.volume && d) {
-    dragging = false;
     return run("media_control", { id: d.id, player: t.dataset.volume, action: "set_volume", value: Number(t.value) });
   }
 });
@@ -666,7 +720,7 @@ document.addEventListener("keydown", (e) => {
     if (!d || !d.paired || !d.connected) return toast("Open a connected device to send files to it");
     run("send_files", { id: d.id, paths }, (n) => `Sending ${n} file${n === 1 ? "" : "s"} to ${d.name}`);
   });
-  await listen("artwork", () => { artCache.clear(); render(); });
+  await listen("artwork", ([device, key]) => { artCache.delete(`${device}|${key}`); render(); });
   await listen("sms", ([device, thread]) => Views.messages.onSms?.(device, thread));
   await listen("sms-status", ([device, ok, detail]) => Views.messages.onStatus?.(device, ok, detail));
   await listen("files-progress", (p) => Views.files.onProgress?.(p));

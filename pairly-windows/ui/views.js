@@ -27,7 +27,13 @@ Views.messages = {
   thread: null, // { thread_id, addresses, names } or { new: true }
   messages: [],
   files: [], // attachments to send
-  pictures: new Map(), // part id → data URL
+  pictures: new Map(), // "device|part id" → data URL (part ids repeat between phones)
+  more: false, // older messages can be loaded
+  sending: false,
+
+  picture(part) {
+    return this.pictures.get(`${this.device}|${part}`);
+  },
 
   mount(page, d) {
     this.device = d.id;
@@ -185,17 +191,22 @@ Views.messages = {
     try {
       const page = await invoke("messages", { id: this.device, thread: t.thread_id, before });
       if (this.thread !== t) return;
+      if (older || !this.messages.length) this.more = page.length >= 50;
       if (older) {
         const box = $("m-msgs");
         const fromBottom = box ? box.scrollHeight - box.scrollTop : 0;
         this.messages = [...page, ...this.messages];
-        this.drawMessages(page.length >= 50);
+        this.drawMessages();
         if (box) box.scrollTop = box.scrollHeight - fromBottom;
       } else {
-        this.messages = page;
-        this.drawMessages(page.length >= 50);
+        // Older ones loaded before stay, and so does the place, unless reading the newest.
         const box = $("m-msgs");
-        if (box) box.scrollTop = box.scrollHeight;
+        const at = box?.scrollTop ?? 0;
+        const newest = !this.messages.length || !box || box.scrollHeight - at - box.clientHeight < 80;
+        const from = page[0]?.date_ms ?? 0;
+        this.messages = [...this.messages.filter((m) => !m.pending && !m.failed && m.date_ms < from), ...page];
+        this.drawMessages();
+        if (box) box.scrollTop = newest ? box.scrollHeight : at;
       }
     } catch (e) {
       const box = $("m-msgs");
@@ -203,7 +214,7 @@ Views.messages = {
     }
   },
 
-  drawMessages(more) {
+  drawMessages() {
     const box = $("m-msgs");
     if (!box) return;
     const group = this.thread.addresses.length > 1;
@@ -214,18 +225,18 @@ Views.messages = {
       lastDay = day;
       const who = group && !m.outgoing ? `<div class="who">${esc(this.nameOf(m.address))}</div>` : "";
       const parts = m.attachments.map((a) => a.mime.startsWith("image/")
-        ? `<button class="pic" data-part="${a.part_id}" data-name="${esc(a.name)}" data-mime="${esc(a.mime)}">${this.pictures.has(a.part_id) ? `<img src="${esc(this.pictures.get(a.part_id))}" alt="">` : "🖼️ Picture"}</button>`
+        ? `<button class="pic" data-part="${a.part_id}" data-name="${esc(a.name)}" data-mime="${esc(a.mime)}">${this.picture(a.part_id) ? `<img src="${esc(this.picture(a.part_id))}" alt="Picture">` : "🖼️ Picture"}</button>`
         : `<button class="chip" data-part="${a.part_id}" data-name="${esc(a.name)}" data-mime="${esc(a.mime)}">📎 ${esc(a.name || a.mime)} · ${humanSize(a.size)}</button>`).join("");
-      const pending = m.pending ? `<small>Sending…</small>` : `<small>${esc(new Date(m.date_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</small>`;
+      const pending = m.failed ? `<small>Not sent</small>` : m.pending ? `<small>Sending…</small>` : `<small>${esc(new Date(m.date_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</small>`;
       return `${sep}<div class="bubble ${m.outgoing ? "out" : "in"}">${who}${parts}${m.body ? `<div class="body">${esc(m.body)}</div>` : ""}${pending}</div>`;
     });
-    box.innerHTML = (more ? `<button class="btn older" id="m-older">Load older messages</button>` : "") +
+    box.innerHTML = (this.more ? `<button class="btn older" id="m-older">Load older messages</button>` : "") +
       (items.join("") || `<div class="hint-line">No messages</div>`);
     $("m-older")?.addEventListener("click", () => this.loadMessages(true));
     box.querySelectorAll("[data-part]").forEach((b) => b.addEventListener("click", () => this.attachment(b)));
     // Show the newest pictures straight away.
     [...box.querySelectorAll(".pic[data-part]")].slice(-6).forEach((b) => {
-      if (!this.pictures.has(Number(b.dataset.part))) this.attachment(b);
+      if (!this.picture(Number(b.dataset.part))) this.attachment(b);
     });
   },
 
@@ -236,12 +247,18 @@ Views.messages = {
   },
 
   async attachment(b) {
-    const part = Number(b.dataset.part);
+    const part = Number(b.dataset.part), device = this.device;
     try {
-      const got = await invoke("sms_attachment", { id: this.device, part, name: b.dataset.name, mime: b.dataset.mime });
+      const got = await invoke("sms_attachment", { id: device, part, name: b.dataset.name, mime: b.dataset.mime });
       if (got.url) {
-        this.pictures.set(part, got.url);
-        b.innerHTML = `<img src="${esc(got.url)}" alt="">`;
+        // The last few dozen: they're held whole.
+        if (this.pictures.size >= 40) this.pictures.delete(this.pictures.keys().next().value);
+        this.pictures.set(`${device}|${part}`, got.url);
+        // Reading the newest: stay there when the picture makes the page longer.
+        const box = $("m-msgs");
+        const newest = box && box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+        b.innerHTML = `<img src="${esc(got.url)}" alt="Picture">`;
+        if (newest) b.firstElementChild.addEventListener("load", () => { box.scrollTop = box.scrollHeight; });
       } else if (got.path) {
         toast(`Saved to ${got.path}`);
       }
@@ -253,7 +270,7 @@ Views.messages = {
   async send() {
     const t = this.thread;
     const text = $("m-text");
-    if (!t || !text) return;
+    if (!t || !text || this.sending) return; // Enter twice mustn't send twice
     const body = text.value.trim();
     const addresses = t.new
       ? ($("m-to")?.value ?? "").split(/[,;]/).map((a) => a.trim()).filter(Boolean)
@@ -261,11 +278,15 @@ Views.messages = {
     if (!addresses.length) return toast("Who to? Type a phone number.");
     if (!body && !this.files.length) return;
     const files = this.files;
+    this.sending = true;
     try {
       await invoke("send_sms", { id: this.device, addresses, body, files });
     } catch (e) {
       return toast(String(e));
+    } finally {
+      this.sending = false;
     }
+    if (this.thread !== t) return; // another conversation was opened meanwhile
     text.value = "";
     text.style.height = "auto";
     this.files = [];
@@ -281,7 +302,7 @@ Views.messages = {
       }, 2500);
     } else {
       this.messages.push({ id: -1, thread_id: t.thread_id, address: "", body, date_ms: Date.now(), outgoing: true, read: true, attachments: [], pending: true });
-      this.drawMessages(false);
+      this.drawMessages();
       const box = $("m-msgs");
       if (box) box.scrollTop = box.scrollHeight;
     }
@@ -302,7 +323,13 @@ Views.messages = {
 
   onStatus(device, ok) {
     if (device !== this.device || view !== "messages") return;
-    if (ok && this.thread && !this.thread.new) setTimeout(() => this.loadMessages(false), 800);
+    if (!this.thread || this.thread.new) return;
+    if (ok) return setTimeout(() => this.loadMessages(false), 800);
+    const waiting = this.messages.find((m) => m.pending);
+    if (!waiting) return;
+    waiting.pending = false;
+    waiting.failed = true;
+    this.drawMessages();
   },
 };
 
@@ -337,7 +364,7 @@ Views.contacts = {
 
   update(d) {
     const box = $("c-call");
-    if (box) box.innerHTML = callCard(d);
+    if (box) fill(box, callCard(d));
   },
 
   async load() {

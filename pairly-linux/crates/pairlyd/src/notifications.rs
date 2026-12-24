@@ -110,7 +110,8 @@ pub fn show_simple(conn: &Connection, summary: impl Into<String>, body: impl Int
     tokio::spawn(async move { notify(&conn, &summary, &body, &[], false).await });
 }
 
-/// Show a notification of our own with `(key, label)` buttons. A `persistent` one stays until
+/// Show a notification of our own with `(key, label)` buttons. `body` is plain text, often from
+/// another device: it's escaped here, so it can't bring links or formatting along. A `persistent` one stays until
 /// answered. Returns the server's id for matching `ActionInvoked`.
 pub async fn notify(
     conn: &Connection,
@@ -119,6 +120,13 @@ pub async fn notify(
     actions: &[(&str, &str)],
     persistent: bool,
 ) -> Option<u32> {
+    let escaped;
+    let body = if !body.is_empty() && supports_markup(conn).await {
+        escaped = escape_markup(body);
+        &escaped
+    } else {
+        body
+    };
     let hints: HashMap<&str, Value<'_>> = HashMap::new();
     let actions: Vec<&str> = actions.iter().flat_map(|(k, l)| [*k, *l]).collect();
     let timeout = if persistent { 0i32 } else { -1 };
@@ -149,7 +157,7 @@ pub async fn notify(
     }
 }
 
-pub async fn supports_markup(conn: &Connection) -> bool {
+async fn supports_markup(conn: &Connection) -> bool {
     let caps: Vec<String> = match conn
         .call_method(Some(SERVICE), PATH, Some(IFACE), "GetCapabilities", &())
         .await
@@ -160,7 +168,7 @@ pub async fn supports_markup(conn: &Connection) -> bool {
     caps.iter().any(|c| c == "body-markup")
 }
 
-pub fn escape_markup(s: &str) -> String {
+fn escape_markup(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

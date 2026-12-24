@@ -28,8 +28,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.DigestOutputStream
 import java.security.MessageDigest
 
 /**
@@ -143,22 +145,29 @@ object Updater {
             deleteRecursively()
             mkdirs()
         }
-        val bytes = runCatching { get(release.apkUrl) }.getOrElse {
+        val apk = File(dir, release.apkName)
+        // Straight to the file, hashed on the way: the APK is too big to hold in memory.
+        val digest = MessageDigest.getInstance("SHA-256")
+        runCatching {
+            get(release.apkUrl) { input ->
+                DigestOutputStream(apk.outputStream(), digest).use { input.copyTo(it, 64 * 1024) }
+            }
+        }.getOrElse {
             if (it is NotFound) error("the release has no APK") else throw it
         }
         // Android checks the APK's signature itself; the checksum also catches a broken download.
-        runCatching { get(release.sumsUrl) }.getOrNull()?.let { sums ->
+        runCatching { get(release.sumsUrl) { it.readBytes() } }.getOrNull()?.let { sums ->
             val expected = sums.decodeToString().lines()
                 .map { it.trim().split(Regex("\\s+")) }
                 .firstOrNull { it.size == 2 && it[1].trimStart('*') == release.apkName }
                 ?.get(0)
-            val actual = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
             check(expected == null || expected.equals(actual, ignoreCase = true)) { "the download is damaged" }
         }
-        return File(dir, release.apkName).apply { writeBytes(bytes) }
+        return apk
     }
 
-    private fun get(url: String): ByteArray {
+    private fun <T> get(url: String, read: (InputStream) -> T): T {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 15_000
         conn.readTimeout = 60_000
@@ -166,7 +175,7 @@ object Updater {
         try {
             if (conn.responseCode == 404) throw NotFound()
             check(conn.responseCode == 200) { "GitHub answered ${conn.responseCode}" }
-            return conn.inputStream.use { it.readBytes() }
+            return conn.inputStream.use(read)
         } finally {
             conn.disconnect()
         }

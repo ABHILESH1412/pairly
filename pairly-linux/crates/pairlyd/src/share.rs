@@ -333,7 +333,6 @@ pub async fn run(
             }
         };
     let ui = Ui {
-        markup: notifications::supports_markup(&conn).await,
         emitter: SignalEmitter::new(&conn, pairly_dbus::OBJECT_PATH).ok(),
         conn: conn.clone(),
     };
@@ -360,27 +359,11 @@ pub async fn run(
 struct Ui {
     conn: Connection,
     emitter: Option<SignalEmitter<'static>>,
-    markup: bool,
 }
 
 impl Ui {
-    fn text(&self, s: &str) -> String {
-        if self.markup {
-            notifications::escape_markup(s)
-        } else {
-            s.to_owned()
-        }
-    }
-
     async fn notify(&self, summary: &str, body: &str, actions: &[(&str, &str)]) -> Option<u32> {
-        notifications::notify(
-            &self.conn,
-            summary,
-            &self.text(body),
-            actions,
-            !actions.is_empty(),
-        )
-        .await
+        notifications::notify(&self.conn, summary, body, actions, !actions.is_empty()).await
     }
 
     async fn signal(&self, t: &Transfer, path: Option<&Path>) {

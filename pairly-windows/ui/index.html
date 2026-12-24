@@ -17,7 +17,7 @@
       <nav id="device-list" class="device-list"></nav>
       <footer class="power-bar">
         <span id="power-label">Pairly is on</span>
-        <label class="switch"><input type="checkbox" id="power-switch" checked><span></span></label>
+        <label class="switch"><input type="checkbox" id="power-switch" aria-labelledby="power-label" checked><span></span></label>
       </footer>
     </aside>
 
@@ -32,8 +32,8 @@
     </main>
   </div>
 
-  <div id="modal" class="modal" hidden><div class="dialog" id="dialog"></div></div>
-  <div id="toasts" class="toasts"></div>
+  <div id="modal" class="modal" hidden><div class="dialog" id="dialog" role="dialog" aria-modal="true" tabindex="-1"></div></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 
   <script src="views.js"></script>
   <script src="app.js"></script>

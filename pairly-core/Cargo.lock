@@ -1442,6 +1442,7 @@ dependencies = [
  "async-trait",
  "futures",
  "pairly-core",
+ "pairly-crypto",
  "pairly-proto",
  "rand",
  "ring",

@@ -18,6 +18,9 @@ use tracing::{debug, info};
 
 use crate::hub::Hub;
 
+/// Connections from one address before its next ones must show that they receive there. Else
+/// someone could use up another address's share with packets that only claim to be from it.
+const UNPROVEN_CONNS: usize = 4;
 /// How long a new stream may take to say what it wants.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -142,6 +145,20 @@ impl Relay {
     }
 }
 
+/// Who a connection counts against. IPv6 hands every customer a whole /64: counting single
+/// addresses would be no limit at all.
+fn source(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
+/// Compare tokens in the same time wherever they differ, so timing doesn't give one away.
+fn same_token(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
 async fn accept_loop(
     endpoint: quinn::Endpoint,
     config: Arc<Config>,
@@ -151,9 +168,15 @@ async fn accept_loop(
     let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::default();
     let mut next_id: u64 = 0;
     while let Some(incoming) = endpoint.accept().await {
-        let ip = incoming.remote_address().ip().to_canonical();
+        let ip = source(incoming.remote_address().ip());
         {
             let mut counts = per_ip.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = counts.get(&ip).copied().unwrap_or(0);
+            if now >= UNPROVEN_CONNS && !incoming.remote_address_validated() {
+                drop(counts);
+                let _ = incoming.retry();
+                continue;
+            }
             let count = counts.entry(ip).or_default();
             if *count >= config.max_conns_per_ip {
                 stats.denied.fetch_add(1, Ordering::Relaxed);
@@ -221,7 +244,7 @@ async fn serve_stream(
         || join
             .token
             .as_ref()
-            .is_some_and(|t| config.tokens.iter().any(|ok| ok == t));
+            .is_some_and(|t| config.tokens.iter().any(|ok| same_token(ok, t)));
     if !authorized {
         stats.denied.fetch_add(1, Ordering::Relaxed);
         let _ = send.write_all(&[proto::DENIED]).await;
@@ -251,5 +274,26 @@ pub async fn report_stats(stats: Arc<Stats>, interval: Duration) {
 impl Relay {
     pub fn stats_handle(&self) -> Arc<Stats> {
         self.stats.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_counts_by_network() {
+        let ip = |s: &str| source(s.parse().expect("an address"));
+        assert_eq!(ip("2001:db8:1:2::1"), ip("2001:db8:1:2:ffff::9"));
+        assert_ne!(ip("2001:db8:1:2::1"), ip("2001:db8:1:3::1"));
+        assert_ne!(ip("192.0.2.1"), ip("192.0.2.2"));
+        assert_eq!(ip("::ffff:192.0.2.1"), ip("192.0.2.1"));
+    }
+
+    #[test]
+    fn tokens_compare() {
+        assert!(same_token("abc", "abc"));
+        assert!(!same_token("abc", "abd"));
+        assert!(!same_token("abc", "ab"));
     }
 }

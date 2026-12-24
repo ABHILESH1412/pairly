@@ -437,6 +437,8 @@ const A_CLSE: u32 = 0x4553_4c43;
 const A_VERSION: u32 = 0x0100_0001;
 const A_STLS_VERSION: u32 = 0x0100_0000;
 const MAX_PAYLOAD: u32 = 1024 * 1024;
+/// Our commands print a line or two.
+const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 
 struct Message {
     command: u32,
@@ -511,6 +513,9 @@ pub fn shell(port: u16, key_pkcs8: &[u8], command: &str) -> Result<String> {
         match m.command {
             A_OKAY => {}
             A_WRTE => {
+                if output.len() + m.data.len() > MAX_OUTPUT {
+                    return Err("the command printed too much".into());
+                }
                 output.extend_from_slice(&m.data);
                 write_message(&mut tls, A_OKAY, LOCAL, m.arg0, &[])?;
             }

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "viewers",
+  "description": "What the windows showing another device's screen, and the laser pointer, may use",
+  "windows": ["screen-*", "laser"],
+  "permissions": ["core:default", "core:window:allow-set-fullscreen"]
+}

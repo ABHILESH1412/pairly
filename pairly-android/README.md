@@ -11,7 +11,7 @@ Requirements: rustup with the Android targets, `cargo install cargo-ndk`, the An
 NDK (`ndkVersion` in `gradle/libs.versions.toml`), JDK 21+ (Android Studio's JBR works).
 
 ```sh
-./gradlew installDebug                                # builds Rust for arm64-v8a + x86_64 too
+./gradlew installDebug                                # builds Rust for arm64-v8a and x86_64 too (releases: arm64-v8a only)
 ./gradlew installDebug -Ppairly.abis=arm64-v8a        # faster: phone ABI only
 ```
 

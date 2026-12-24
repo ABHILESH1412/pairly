@@ -219,7 +219,11 @@ struct Stream {
 /// The video size for a `w`×`h` screen: at most [`MAX_WIDTH`] wide ([`INTERNET_WIDTH`] over
 /// the internet), even sides.
 fn video_size(w: u32, h: u32) -> (u32, u32) {
-    let max = if internet() { INTERNET_WIDTH } else { MAX_WIDTH };
+    let max = if internet() {
+        INTERNET_WIDTH
+    } else {
+        MAX_WIDTH
+    };
     let scale = (f64::from(max) / f64::from(w.max(1))).min(1.0);
     (
         ((f64::from(w) * scale) as u32 / 2) * 2,
@@ -234,18 +238,27 @@ fn encode(w: u32, h: u32) -> String {
     // mobile uploads. A key frame every 2 s (or on request) lets the viewer recover.
     let (kbit, fps) = if internet() { (1500, 20) } else { (5000, 30) };
     let keys = fps * 2;
-    let encoder = if gstreamer::ElementFactory::find("vah264enc").is_some() {
-        format!("vah264enc rate-control=cbr bitrate={kbit} key-int-max={keys} b-frames=0")
+    let (vw, vh) = video_size(w, h);
+    let has = |name| gstreamer::ElementFactory::find(name).is_some();
+    let encoder = if has("vah264enc") && has("vapostproc") {
+        // Pictures must reach the encoder through vapostproc, as NV12: handed over directly,
+        // Intel's driver garbles the top of the picture at some sizes (1280×720 for one), and
+        // it skews other formats at some widths. It scales on the GPU as well.
+        format!(
+            "video/x-raw,format=NV12 ! vapostproc \
+             ! video/x-raw(memory:VAMemory),format=NV12,width={vw},height={vh},pixel-aspect-ratio=1/1 \
+             ! vah264enc rate-control=cbr bitrate={kbit} key-int-max={keys} b-frames=0"
+        )
     } else {
         format!(
-            "x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbit} key-int-max={keys}"
+            "videoscale ! video/x-raw,format=NV12,width={vw},height={vh} \
+             ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbit} key-int-max={keys}"
         )
     };
-    let (vw, vh) = video_size(w, h);
+    // The rate first: frames that won't be sent aren't converted either.
     format!(
-        "videoconvert ! videoscale ! videorate \
-         ! video/x-raw,format=NV12,width={vw},height={vh},framerate={fps}/1 \
-         ! {encoder} ! h264parse config-interval=-1 \
+        "videorate ! video/x-raw,framerate={fps}/1 ! videoconvert ! {encoder} \
+         ! h264parse config-interval=-1 \
          ! video/x-h264,stream-format=byte-stream,alignment=au \
          ! appsink name=out emit-signals=true sync=false max-buffers=4 drop=true"
     )
