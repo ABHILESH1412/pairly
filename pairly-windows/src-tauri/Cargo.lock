@@ -3515,7 +3515,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "ciborium",
@@ -3532,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-crypto"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "blake2",
  "chacha20poly1305 0.10.1",
@@ -3547,7 +3547,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-plugins"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-proto"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ciborium",
  "serde",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-transport-lan"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "if-addrs",
@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-transport-relay"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "data-encoding",
@@ -3609,7 +3609,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-windows"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "arboard",
