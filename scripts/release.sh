@@ -270,7 +270,9 @@ signed=("$out/$bundle.tar.gz")
 if [ "$build_flatpak" = 1 ]; then
   step "Building the Flatpak (every Linux distribution)"
   # The builder runs in its own sandbox: its jobs, not a memory cap, keep RAM in check.
-  flatpak run org.flatpak.Builder --user --force-clean --jobs="$CARGO_BUILD_JOBS" \
+  # Without rofiles-fuse, a file system it lays over the build to save copying: that can drop
+  # out mid-build ("Transport endpoint is not connected").
+  flatpak run org.flatpak.Builder --user --force-clean --disable-rofiles-fuse --jobs="$CARGO_BUILD_JOBS" \
     --state-dir="$fp_work/state" --repo="$fp_work/repo" "$fp_work/build" "$fp_manifest" \
     >"$fp_work/build.log" 2>&1 || die "the Flatpak build failed: see $fp_work/build.log"
   # Installing the file fetches the GNOME runtime from Flathub when it's missing.
