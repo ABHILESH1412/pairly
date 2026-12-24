@@ -46,6 +46,25 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.2" date="2026-12-24">
+      <description>
+        <ul>
+          <li>Much smaller downloads: the Android app is about half the size, and the Linux programs take 45% less space</li>
+          <li>Phone app: only for 64-bit ARM phones now (nearly all of them); x86 Chromebooks and emulators are no longer supported</li>
+          <li>Uploads to a phone or PC send several pieces at once, which helps most over the internet</li>
+          <li>Windows: shared screens reach the window by a faster path, with less delay and work for the PC</li>
+          <li>The phone's touchpad sends movement straight away, and does next to nothing while you don't touch it</li>
+          <li>A mouse button held on the phone is let go on the PC if the connection drops</li>
+          <li>Windows: clicks are no longer lost while files transfer, and the pairing prompt closes when pairing fails</li>
+          <li>Windows: pictures in texts can't show up in another phone's conversation, and pressing Enter twice no longer sends a text twice</li>
+          <li>Linux: fixed a green band across the top of the PC's screen when watching it over the internet (on Intel graphics), and sharing the screen takes less work</li>
+          <li>Linux: Pairly opens on a device that's connected</li>
+          <li>Phone app: tidier permission cards and lists, and long lists of commands or devices scroll</li>
+          <li>Security: tighter limits on what unknown devices can use up, answers accepted only from the device that was asked, and updates checked to be the version they claim</li>
+          <li>Old album covers and pictures from texts are cleared from the PC's cache after a month</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.1" date="2026-12-24">
       <description>
         <ul>
