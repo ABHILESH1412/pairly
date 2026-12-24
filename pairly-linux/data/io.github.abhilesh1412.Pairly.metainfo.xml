@@ -46,6 +46,23 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.0" date="2026-12-24">
+      <description>
+        <ul>
+          <li>Live control of your phone from the PC: it follows your drags as you make them</li>
+          <li>Smooth touchpad and mouse wheel scrolling on the phone's screen</li>
+          <li>Paste into the phone with Ctrl+V, in any language, and use shortcuts such as Ctrl+C</li>
+          <li>The phone's screen opens much faster, and recovers cleanly when the connection drops a picture</li>
+          <li>Controlling the phone over mobile data no longer waits for its video to finish sending</li>
+          <li>The screen window tells you what it is waiting for, and has a Try Again button</li>
+          <li>Security: other apps on the phone can no longer pose as Pairly or as its screen helper</li>
+          <li>Security: on Windows, files attached to text messages are no longer run when you click them</li>
+          <li>Security: safer handling of received file names, shared folders and files shared from other apps</li>
+          <li>Security: updated the encryption, networking and database libraries to fix known problems</li>
+          <li>Fixed blank messages on Linux for files and devices with "&amp;" in their name</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-11-17">
       <description>
         <ul>

@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "ciborium",
@@ -2111,7 +2111,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-crypto"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake2",
  "chacha20poly1305 0.10.1",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-dbus"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "zbus",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-gtk"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "futures-util",
  "gstreamer",
@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-plugins"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-proto"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ciborium",
  "serde",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-transport-bt"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "bluer",
@@ -2191,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-transport-lan"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "if-addrs",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "pairly-transport-relay"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "data-encoding",
@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "pairlyd"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
