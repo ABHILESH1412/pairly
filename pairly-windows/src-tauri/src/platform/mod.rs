@@ -54,6 +54,73 @@ pub fn battery() -> Option<BatteryState> {
     }
 }
 
+/// Whether this PC runs on mains power (one without a battery does).
+fn plugged_in() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut status = SYSTEM_POWER_STATUS::default();
+        // SAFETY: a plain out-parameter call.
+        unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 1
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+/// Keep this PC from going to sleep by itself while it's plugged in (its display may still
+/// switch off), so that it can be reached. Called again every minute.
+pub fn stay_awake(on: bool) {
+    let on = on && plugged_in();
+    #[cfg(windows)]
+    {
+        use std::sync::Mutex;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Power::{
+            PowerClearRequest, PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest,
+        };
+        use windows::Win32::System::Threading::{
+            POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+        };
+        // The request while it's on (a handle, kept as a number).
+        static REQUEST: Mutex<Option<isize>> = Mutex::new(None);
+        let mut request = REQUEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (*request, on) {
+            (None, true) => {
+                let mut why: Vec<u16> = "Your devices can reach this PC through Pairly\0"
+                    .encode_utf16()
+                    .collect();
+                let context = REASON_CONTEXT {
+                    Version: 0,
+                    Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                    Reason: REASON_CONTEXT_0 {
+                        SimpleReasonString: windows::core::PWSTR(why.as_mut_ptr()),
+                    },
+                };
+                // SAFETY: the reason lives through the call that copies it.
+                if let Ok(handle) = unsafe { PowerCreateRequest(&context) } {
+                    // SAFETY: a new request, kept until it's switched off.
+                    let _ = unsafe { PowerSetRequest(handle, PowerRequestSystemRequired) };
+                    *request = Some(handle.0 as isize);
+                }
+            }
+            (Some(handle), false) => {
+                let handle = HANDLE(handle as *mut _);
+                // SAFETY: the request made above, closed once.
+                unsafe {
+                    let _ = PowerClearRequest(handle, PowerRequestSystemRequired);
+                    let _ = CloseHandle(handle);
+                }
+                *request = None;
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 /// Lock the screen, power off or restart (asked by a paired phone).
 pub fn power(action: pairly_plugins::power::PowerAction) -> Result<(), String> {
     #[cfg(windows)]

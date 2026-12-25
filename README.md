@@ -72,6 +72,10 @@ clipboard, media, screens and remote control, all end-to-end encrypted.
   then E: Super+E; Super twice: Super on its own). Swipe sideways with three fingers to switch
   desktop.
 
+- 🔒 **A locked Windows PC:** turn on "Use this PC while it's locked" in Pairly's settings there
+  (needs an administrator, once), and you see its lock screen and unlock it with its PIN or
+  password. "Stay awake while plugged in" keeps it reachable while you're away.
+
 ### 🖱️ Remote control
 - **Touchpad and keyboard:** your phone moves the PC's mouse and types on it.
 - **Presenter:** next and previous slide, with a 🔴 **laser pointer** drawn on the PC's screen.

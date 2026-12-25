@@ -136,6 +136,24 @@ Each Android permission is asked for separately and can be withdrawn in system s
 **Not yet:** per-device permissions (for example, a second PC that may receive files but not
 browse the phone).
 
+### Using a Windows PC while it's locked
+
+Off by default. Windows keeps its lock screen away from ordinary programs, so this needs a
+service with the system's rights; turning it on takes an administrator's approval.
+
+- Paired devices that may control the PC then see the lock screen and can type there. They need
+  the PIN or password like anyone at the PC; Pairly doesn't store it, log it or go around it.
+- The service runs from Program Files, where only administrators can write, and takes orders
+  only from Windows. Its helper (which records and types) runs **only while the PC is locked**,
+  so no program can use it to answer an administrator prompt on an unlocked PC.
+- The helper's pipe is open to the signed-in user alone, not over the network. The app checks
+  that the system owns the pipe before typing on it, so another program can't pose as the helper
+  to catch a password.
+- What it does allow: a program already running as that user can see the lock screen and type on
+  it. It would still need the password.
+- App updates don't replace the service (that would need an administrator each time). Turning the
+  setting off and on installs the app's current version.
+
 ## 6. What the relay can see
 
 The relay can see:

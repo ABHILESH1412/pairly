@@ -24,6 +24,9 @@ The same as the Linux app:
   shortcuts included (same Wi-Fi)
 - This PC's screen on the phone or another PC, to watch and control it (same Wi-Fi; a
   notification shows while it lasts, with a button to stop it)
+- This PC while it's locked (Settings; off by default): the lock screen is shown, and unlocked
+  with the PIN or password. It takes a small Windows service, installed with an administrator's
+  approval: see `src-tauri/src/locked/mod.rs`
 - Media both ways: the phone's music in the window, and this PC's players (Spotify, browsers,
   Media Player… anything using Windows' media controls) on the phone
 - Clipboard both ways (automatic, or on request); links and text
@@ -60,6 +63,9 @@ without one: it pairs (type `pair <id>`; `devices` lists ids), has texts, contac
 music player, shares a moving test picture as its screen, and on command posts notifications,
 rings, takes calls, points the laser, runs this PC's commands… (`help` lists them).
 `cargo run --example capture_probe` shows which ways of recording the screen work on this PC.
+
+The **Windows lock screen test** workflow (by hand, or pushing a branch `test-windows-…`) locks
+and unlocks a real Windows machine on GitHub, and builds an installer to try.
 
 On Linux (with WebKitGTK) the app builds and runs too, for working on the window; the
 Windows-only parts (power, battery, notifications' buttons, screen recording, Bluetooth, media

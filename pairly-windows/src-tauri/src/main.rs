@@ -6,6 +6,7 @@
 mod backend;
 mod commands;
 mod hosts;
+mod locked;
 mod phone;
 mod platform;
 mod screen;
@@ -142,16 +143,28 @@ async fn set_option(backend: Backends<'_>, key: String, on: bool) -> Answer {
         "pause_media_for_calls" => s.pause_media_for_calls = on,
         "power_from_phone" => s.power_from_phone = on,
         "share_screen" => s.share_screen = on,
+        "stay_awake" => s.stay_awake = on,
         "open_links" => s.open_links = on,
         "share_files" => s.share_files = on,
         "share_changes" => s.share_changes = on,
         _ => {}
     });
+    if key == "stay_awake" {
+        backend.keep_reachable();
+    }
     if restart && backend.settings().enabled {
         backend.inner().restart().await.map_err(text)?;
     }
     backend.emit();
     Ok(())
+}
+
+/// Using this PC while it's locked: Windows asks for an administrator.
+#[tauri::command]
+async fn set_lock_access(backend: Backends<'_>, on: bool) -> Answer {
+    let result = tokio::task::spawn_blocking(move || locked::ask(on)).await;
+    backend.emit();
+    result.map_err(text)?
 }
 
 /// The folder paired devices may browse.
@@ -483,6 +496,10 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 fn main() {
+    // The service for using this PC while it's locked, and what installs it.
+    if let Some(code) = locked::special_start() {
+        std::process::exit(code);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("PAIRLY_LOG")
@@ -589,6 +606,7 @@ fn main() {
             rename,
             set_theme,
             set_option,
+            set_lock_access,
             set_share_folder,
             autostart,
             check_update,

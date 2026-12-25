@@ -335,6 +335,9 @@ function settingsPage() {
   const btText = bt === "on" ? "On: bonded phones can connect without a network"
     : bt === "off" || !bt ? "Phones reach this PC only over the network"
     : `Not available: ${esc(bt)}`;
+  const lockText = state.lock_access === "stopped"
+    ? "Its Windows service isn't running: restart this PC, or turn this off and on again"
+    : "Your devices see the lock screen, and you unlock it with your PIN or password. Turning this on needs an administrator.";
   const pcn = pcNotifications;
   const pcStatus = !pcn ? "…" : pcn.status === "on" ? "Your phone gets this PC's notifications" : esc(pcn.status);
   const apps = pcn?.apps?.length
@@ -374,6 +377,8 @@ function settingsPage() {
       ${row("Pause music during calls", "This PC's players pause while the phone rings or is in a call", sw("pause_media_for_calls", s.pause_media_for_calls))}
       ${row("Phones may lock, restart or power off this PC", "", sw("power_from_phone", s.power_from_phone))}
       ${row("Phones and PCs may view and control this screen", "Over Wi-Fi or the internet relay; a notification shows while it does", sw("share_screen", s.share_screen))}
+      ${row("Use this PC while it's locked", lockText, sw("lock_access", state.lock_access !== "off", true, "Use this PC while it's locked"))}
+      ${row("Stay awake while plugged in", "A sleeping PC can't be reached. The display still turns off.", sw("stay_awake", s.stay_awake))}
     </div></div>
     <div class="group"><h2>Connections</h2><div class="card">
       <div class="row"><div class="grow"><b>Relay</b>
@@ -684,6 +689,7 @@ document.addEventListener("change", (e) => {
   const d = current();
   if (t.id === "power-switch") return run("set_enabled", { on: t.checked });
   if (t.id === "autostart") return run("autostart", { on: t.checked });
+  if (t.dataset.option === "lock_access") return run("set_lock_access", { on: t.checked });
   if (t.dataset.option) return run("set_option", { key: t.dataset.option, on: t.checked });
   if (t.dataset.app) {
     return run("set_app_muted", { app: t.dataset.app, muted: !t.checked }).then(loadNotificationApps);

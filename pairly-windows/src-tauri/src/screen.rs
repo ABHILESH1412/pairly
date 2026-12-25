@@ -289,6 +289,9 @@ impl Screens {
         if lock(&self.casts).contains_key(&from.id) {
             return Ok(());
         }
+        if crate::locked::locked() && crate::locked::access() != "on" {
+            return Err(crate::locked::NOT_SET_UP.into());
+        }
         let weak = self.backend.clone();
         let peer = from.clone();
         let on_stop = Arc::new(AtomicBool::new(false));

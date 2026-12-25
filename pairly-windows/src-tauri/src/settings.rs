@@ -40,6 +40,8 @@ pub struct Settings {
     pub power_from_phone: bool,
     /// Paired phones may view and control this screen (same network).
     pub share_screen: bool,
+    /// Don't go to sleep by itself while plugged in, so that devices can reach this PC.
+    pub stay_awake: bool,
     /// Open links sent from the phone straight away (else: a notification to open them).
     pub open_links: bool,
     /// Paired devices may browse a folder of this PC and download from it.
@@ -69,6 +71,7 @@ impl Default for Settings {
             pause_media_for_calls: true,
             power_from_phone: true,
             share_screen: true,
+            stay_awake: false,
             open_links: true,
             share_files: false,
             share_folder: None,

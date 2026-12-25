@@ -141,6 +141,8 @@ struct Snapshot {
     relay_error: Option<String>,
     /// Bluetooth: "on", "off" (switched off) or why it isn't there.
     bluetooth: String,
+    /// Using this PC while it's locked: "on", "off" or "stopped".
+    lock_access: &'static str,
 }
 
 pub fn now_ms() -> u64 {
@@ -276,6 +278,7 @@ impl Backend {
                     f.battery.local_changed(state);
                 }
                 last = now;
+                this.keep_reachable();
                 drop(this);
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -283,6 +286,12 @@ impl Backend {
         // This PC's notifications, for paired phones (where Windows allows reading them).
         crate::platform::listener::start(Arc::downgrade(&this));
         this
+    }
+
+    /// Stay awake while plugged in, if the user wants that (and Pairly is on).
+    pub fn keep_reachable(&self) {
+        let s = self.settings();
+        platform::stay_awake(s.stay_awake && s.enabled);
     }
 
     pub fn settings(&self) -> Settings {
@@ -667,6 +676,7 @@ impl Backend {
             local_players: self.media.players(),
             relay_error: lock(&self.relay_error).clone(),
             bluetooth: lock(&self.bluetooth_state).clone(),
+            lock_access: crate::locked::access(),
         };
         let _ = self.app.emit_to("main", "state", snapshot);
     }

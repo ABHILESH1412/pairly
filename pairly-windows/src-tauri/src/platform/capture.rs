@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// The video fits 1920×1080 (or 1080×1920 for an upright screen): see [`output_size`].
 const MAX_SIDE: u32 = 1920;
@@ -25,6 +26,33 @@ pub enum Event {
 }
 
 pub type OnEvent = Box<dyn Fn(Event) -> bool + Send>;
+
+/// Why a recording ended without failing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    Stopped,
+    /// The PC was locked or unlocked (or, for the lock screen's helper, another desktop came
+    /// on screen): it goes on from the other source.
+    Switch,
+}
+
+/// The video's size, once told to the viewer: the same from every source.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Size(Option<(u32, u32)>);
+
+impl Size {
+    /// Tell the viewer the size, the first time. False: it doesn't want the video.
+    pub fn agree(&mut self, width: u32, height: u32, on_event: &OnEvent) -> anyhow::Result<bool> {
+        match self.0 {
+            Some(told) if told == (width, height) => Ok(true),
+            Some(_) => anyhow::bail!("the screen's size changed"),
+            None => {
+                self.0 = Some((width, height));
+                Ok(on_event(Event::Started { width, height }))
+            }
+        }
+    }
+}
 
 pub struct Recording {
     stop: Arc<AtomicBool>,
@@ -198,7 +226,10 @@ pub fn start(internet: bool, on_event: OnEvent) -> anyhow::Result<Recording> {
     std::thread::Builder::new()
         .name("pairly-cast".into())
         .spawn(move || {
-            let reason = match imp::record(&flag, &on_event, internet) {
+            imp::stay_on(true);
+            let result = follow(&flag, &on_event, internet);
+            imp::stay_on(false);
+            let reason = match result {
                 Ok(()) => "the screen sharing ended".to_owned(),
                 Err(e) => {
                     tracing::warn!(error = %e, "screen recording failed");
@@ -210,6 +241,46 @@ pub fn start(internet: bool, on_event: OnEvent) -> anyhow::Result<Recording> {
             }
         })?;
     Ok(Recording { stop, monitor })
+}
+
+/// Record the user's desktop, or the lock screen while the PC is locked, through both.
+fn follow(stop: &AtomicBool, on_event: &OnEvent, internet: bool) -> anyhow::Result<()> {
+    use crate::locked;
+    // Unlocking: the user's desktop may take a moment to be there again.
+    const SETTLE: Duration = Duration::from_secs(5);
+    let mut size = Size::default();
+    let mut switched: Option<Instant> = None;
+    while !stop.load(Ordering::SeqCst) {
+        let locked = locked::locked();
+        let result = if locked {
+            locked::record(stop, on_event, internet, &mut size)
+        } else {
+            imp::record(stop, on_event, internet, &mut size, locked::locked)
+        };
+        match result {
+            Ok(End::Stopped) => break,
+            Ok(End::Switch) => switched = Some(Instant::now()),
+            // It fails when the PC is locked: that's a switch, seen a little late.
+            Err(_) if locked::locked() != locked => switched = Some(Instant::now()),
+            Err(e) if !locked && switched.is_some_and(|at| at.elapsed() < SETTLE) => {
+                tracing::debug!(error = %e, "the desktop isn't back yet");
+            }
+            Err(e) => return Err(e),
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(())
+}
+
+/// The lock screen's helper: record the desktop this thread is on until another comes on screen.
+#[cfg(windows)]
+pub fn record_desktop(
+    stop: &AtomicBool,
+    on_event: &OnEvent,
+    internet: bool,
+    size: &mut Size,
+) -> anyhow::Result<End> {
+    imp::record(stop, on_event, internet, size, crate::locked::input_desktop_moved)
 }
 
 #[cfg(windows)]
@@ -240,7 +311,23 @@ mod imp {
     };
     use windows::core::Interface;
 
-    use super::{Encoder, Event, OnEvent, draw_pointer, internet_size, output_size, scale_bgra};
+    use super::{
+        Encoder, End, Event, OnEvent, Size, draw_pointer, internet_size, output_size, scale_bgra,
+    };
+
+    /// Keep the display on while it's being watched (for the calling thread).
+    pub fn stay_on(on: bool) {
+        use windows::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+        let state = if on {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: a plain setting of this thread.
+        unsafe { SetThreadExecutionState(state) };
+    }
 
     /// The longest gap between pictures sent while the screen is still.
     const KEEP_ALIVE: Duration = Duration::from_secs(1);
@@ -252,6 +339,8 @@ mod imp {
     const KEY_EVERY_AT_START: Duration = Duration::from_millis(500);
     const START: Duration = Duration::from_secs(4);
     const FRAME_GAP: Duration = Duration::from_millis(33);
+    /// How often to look whether another desktop (the lock screen) took over.
+    const LOOK_EVERY: Duration = Duration::from_millis(250);
     /// 20 frames a second over the internet relay.
     const INTERNET_FRAME_GAP: Duration = Duration::from_millis(50);
     /// Screen copies without duplication: about 15 a second.
@@ -584,7 +673,15 @@ mod imp {
         }
     }
 
-    pub fn record(stop: &AtomicBool, on_event: &OnEvent, internet: bool) -> anyhow::Result<()> {
+    /// Record until stopped, or until `elsewhere` says another desktop took over (asked a few
+    /// times a second, and whenever recording fails).
+    pub fn record(
+        stop: &AtomicBool,
+        on_event: &OnEvent,
+        internet: bool,
+        size: &mut Size,
+        elsewhere: fn() -> bool,
+    ) -> anyhow::Result<End> {
         let mut cap = Source::open()?;
         let (width, height) = cap.size();
         let (ow, oh) = if internet {
@@ -594,11 +691,8 @@ mod imp {
         };
         let mut encoder = Encoder::new(ow, oh, internet)?;
         let gap = if internet { INTERNET_FRAME_GAP } else { FRAME_GAP };
-        if !on_event(Event::Started {
-            width: ow,
-            height: oh,
-        }) {
-            return Ok(());
+        if !size.agree(ow, oh, on_event)? {
+            return Ok(End::Stopped);
         }
         let mut picture = vec![0u8; (ow * oh * 4) as usize];
         let mut frame = picture.clone();
@@ -609,9 +703,17 @@ mod imp {
         let mut last_key = Instant::now();
         let mut lost = 0;
         let mut last_cursor = (i32::MIN, i32::MIN);
+        let mut looked = Instant::now();
         while !stop.load(Ordering::SeqCst) {
+            if looked.elapsed() >= LOOK_EVERY {
+                looked = Instant::now();
+                if elsewhere() {
+                    return Ok(End::Switch);
+                }
+            }
             let fresh = match cap.next() {
                 Ok(fresh) => fresh,
+                Err(_) if elsewhere() => return Ok(End::Switch),
                 // Resolution change, full-screen game, the secure desktop (UAC): start again.
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST && lost < 20 => {
                     lost += 1;
@@ -672,7 +774,7 @@ mod imp {
                 }
             }
         }
-        Ok(())
+        Ok(End::Stopped)
     }
 }
 
@@ -680,13 +782,21 @@ mod imp {
 mod imp {
     use std::sync::atomic::AtomicBool;
 
-    use super::OnEvent;
+    use super::{End, OnEvent, Size};
+
+    pub fn stay_on(_on: bool) {}
 
     pub fn main_monitor() -> anyhow::Result<(i32, i32, u32, u32)> {
         anyhow::bail!("screen recording is built for Windows")
     }
 
-    pub fn record(_stop: &AtomicBool, _on_event: &OnEvent, _internet: bool) -> anyhow::Result<()> {
+    pub fn record(
+        _stop: &AtomicBool,
+        _on_event: &OnEvent,
+        _internet: bool,
+        _size: &mut Size,
+        _elsewhere: fn() -> bool,
+    ) -> anyhow::Result<End> {
         anyhow::bail!("screen recording is built for Windows")
     }
 }
@@ -710,6 +820,22 @@ mod tests {
             assert!(ow % 8 == 0 && oh % 8 == 0 && ow <= 1920 && oh <= 1920);
             assert!(ow.max(oh) <= 1920 && ow.min(oh) <= 1080, "{w}x{h} -> {ow}x{oh}");
         }
+    }
+
+    #[test]
+    fn the_size_is_told_once_and_stays() {
+        let told = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = told.clone();
+        let on_event: OnEvent = Box::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let mut size = Size::default();
+        assert!(size.agree(1280, 720, &on_event).is_ok_and(|go| go));
+        // Locked, and unlocked again: the viewer's video just goes on.
+        assert!(size.agree(1280, 720, &on_event).is_ok_and(|go| go));
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        assert!(size.agree(1024, 720, &on_event).is_err());
     }
 
     #[test]

@@ -1,0 +1,60 @@
+# Tries using a locked Windows PC for real: installs the service, locks the machine, watches the
+# lock screen and unlocks it with a password. Run by hand, or by pushing a branch `test-windows-*`.
+# Also builds the installer, to try on a PC before releasing.
+name: Windows lock screen test
+on:
+  workflow_dispatch:
+  push:
+    branches: ["test-windows-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  lock:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: pairly-windows/src-tauri
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - name: Lock and unlock this machine
+        run: |
+          # A password made up for this throwaway machine, hidden from the log.
+          password="Pl-$(openssl rand -hex 8)"
+          echo "::add-mask::$password"
+          MSYS_NO_PATHCONV=1 net user "$USERNAME" "$password" > /dev/null
+          PAIRLY_TEST_PASSWORD="$password" \
+          PAIRLY_TEST_EXE="$(cygpath -w "$PWD/target/debug/pairly.exe")" \
+          PAIRLY_TEST_VIDEO="$(cygpath -w "$PWD/lock-screen.h264")" \
+            cargo test --locked --bin pairly -- --ignored --nocapture a_locked_pc
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lock-screen-video
+          path: pairly-windows/src-tauri/lock-screen.h264
+          if-no-files-found: warn
+          retention-days: 3
+
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: python pairly-windows/scripts/set_update_key.py
+      - run: cargo install tauri-cli --version "^2" --locked
+      - working-directory: pairly-windows/src-tauri
+        run: cargo tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer
+          path: pairly-windows/src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 3
