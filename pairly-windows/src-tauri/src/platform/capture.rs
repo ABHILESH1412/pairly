@@ -248,10 +248,13 @@ fn follow(stop: &AtomicBool, on_event: &OnEvent, internet: bool) -> anyhow::Resu
     use crate::locked;
     // Unlocking: the user's desktop may take a moment to be there again.
     const SETTLE: Duration = Duration::from_secs(5);
+    // An administrator prompt closes itself after two minutes.
+    const PROMPT: Duration = Duration::from_secs(180);
     let mut size = Size::default();
     let mut switched: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
         let locked = locked::locked();
+        tracing::info!(locked, "recording the screen");
         let result = if locked {
             locked::record(stop, on_event, internet, &mut size)
         } else {
@@ -264,6 +267,20 @@ fn follow(stop: &AtomicBool, on_event: &OnEvent, internet: bool) -> anyhow::Resu
             Err(_) if locked::locked() != locked => switched = Some(Instant::now()),
             Err(e) if !locked && switched.is_some_and(|at| at.elapsed() < SETTLE) => {
                 tracing::debug!(error = %e, "the desktop isn't back yet");
+            }
+            // An administrator prompt: the picture stands still until it's answered at the PC.
+            Err(_) if !locked && locked::protected_page() => {
+                tracing::info!("a protected Windows page is open: the screen sharing waits");
+                let begun = Instant::now();
+                while locked::protected_page() && !locked::locked() && !stop.load(Ordering::SeqCst)
+                {
+                    anyhow::ensure!(
+                        begun.elapsed() < PROMPT,
+                        "Windows shows a page that can't be shared"
+                    );
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                switched = Some(Instant::now());
             }
             Err(e) => return Err(e),
         }

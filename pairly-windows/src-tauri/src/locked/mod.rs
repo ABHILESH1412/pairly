@@ -40,7 +40,7 @@ pub use client::{Keys, record};
 #[cfg(windows)]
 pub use install::{access, ask};
 #[cfg(windows)]
-pub use win::{input_desktop_moved, locked};
+pub use win::{input_desktop_moved, locked, protected_page};
 
 /// Raised when the messages change: an older service then has to be installed again.
 const PROTOCOL: u8 = 1;
@@ -150,6 +150,10 @@ mod elsewhere {
         false
     }
 
+    pub fn protected_page() -> bool {
+        false
+    }
+
     pub fn access() -> &'static str {
         "off"
     }
@@ -170,7 +174,7 @@ mod elsewhere {
     }
 }
 #[cfg(not(windows))]
-pub use elsewhere::{Keys, access, ask, locked, record};
+pub use elsewhere::{Keys, access, ask, locked, protected_page, record};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -331,9 +335,10 @@ mod tests {
                 modifiers: Modifiers::default(),
             });
         };
-        // Lift the curtain, then the password.
+        // Lift the curtain: the password page is on another desktop than the clock.
         key(SpecialKey::Space);
         std::thread::sleep(Duration::from_secs(4));
+        wait("pictures of the password page", 15, more(3));
         input.key(KeyInput {
             text: Some(std::env::var("PAIRLY_TEST_PASSWORD").unwrap()),
             key: None,

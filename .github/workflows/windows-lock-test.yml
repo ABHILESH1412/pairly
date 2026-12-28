@@ -27,6 +27,9 @@ jobs:
           # A password made up for this throwaway machine, hidden from the log.
           password="Pl-$(openssl rand -hex 8)"
           echo "::add-mask::$password"
+          # Windows Server asks for Ctrl+Alt+Delete before the password; an ordinary PC doesn't.
+          MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' \
+            /v DisableCAD /t REG_DWORD /d 1 /f
           MSYS_NO_PATHCONV=1 net user "$USERNAME" "$password" > /dev/null
           PAIRLY_TEST_PASSWORD="$password" \
           PAIRLY_TEST_EXE="$(cygpath -w "$PWD/target/debug/pairly.exe")" \
@@ -49,6 +52,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: python pairly-windows/scripts/set_update_key.py
+      - name: Give this build its own version (the next release replaces it)
+        run: |
+          current=$(sed -n 's/^version = "\(.*\)"/\1/p' pairly-windows/src-tauri/Cargo.toml | head -1)
+          test="${current%.*}.$((${current##*.} + 1))-test.${{ github.run_number }}"
+          sed -i "0,/^version = \".*\"/s//version = \"$test\"/" pairly-windows/src-tauri/Cargo.toml
+          sed -i "s/\"version\": \"$current\"/\"version\": \"$test\"/" pairly-windows/src-tauri/tauri.conf.json
+          grep -m1 '^version' pairly-windows/src-tauri/Cargo.toml
+          grep '"version"' pairly-windows/src-tauri/tauri.conf.json
       - run: cargo install tauri-cli --version "^2" --locked
       - working-directory: pairly-windows/src-tauri
         run: cargo tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}'

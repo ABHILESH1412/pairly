@@ -9,8 +9,9 @@ use windows::Win32::System::RemoteDesktop::{
     WTSQuerySessionInformationW, WTSSessionInfoEx,
 };
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
-    GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+    GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop,
+    UOI_NAME,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{PWSTR, Result};
@@ -79,6 +80,20 @@ const ALL: DESKTOP_ACCESS_FLAGS = DESKTOP_ACCESS_FLAGS(0x1000_0000);
 fn input_desktop() -> Result<HDESK> {
     // SAFETY: a plain call; the caller closes the desktop or keeps it for its thread.
     unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, ALL) }
+}
+
+/// Whether Windows shows a protected page (an administrator prompt, the password page): this
+/// program may not open the desktop it's on.
+pub fn protected_page() -> bool {
+    // SAFETY: a plain call; the desktop is closed below, used by nobody else.
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(desktop) => {
+            // SAFETY: as above.
+            let _ = unsafe { CloseDesktop(desktop) };
+            false
+        }
+        Err(_) => true,
+    }
 }
 
 fn name(desktop: HDESK) -> Option<String> {
