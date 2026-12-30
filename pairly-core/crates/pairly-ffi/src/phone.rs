@@ -686,20 +686,58 @@ impl TryFrom<pairly_plugins::screen::ScreenInput> for ScreenInputData {
     }
 }
 
+/// What the video of the phone's screen should be for the PC watching it.
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct ScreenQualityData {
+    /// The picture's shorter side at most, in pixels.
+    pub short_side: u32,
+    /// Frames per second.
+    pub fps: u32,
+    pub bits_per_second: u32,
+}
+
+/// What the link to the PC asks of the encoder (see `Node::screen_frame`).
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct ScreenFeedbackData {
+    /// Make a key frame now: the link fell behind.
+    pub key_frame: bool,
+    /// Go on at this rate: the link can't keep up with more, or can again.
+    pub bits_per_second: Option<u32>,
+}
+
+impl From<pairly_plugins::screen::Feedback> for ScreenFeedbackData {
+    fn from(feedback: pairly_plugins::screen::Feedback) -> Self {
+        Self {
+            key_frame: feedback.key_frame,
+            bits_per_second: feedback.kbit.map(|kbit| kbit * 1000),
+        }
+    }
+}
+
 /// Implemented in Kotlin: share this phone's screen with a PC that asks (after the user
 /// agrees), stop, and act on the PC's taps and keys.
 #[uniffi::export(with_foreign)]
 pub trait ScreenHandler: Send + Sync {
     /// A PC asks to see the screen. Ask the user; once recording, call `Node::screen_started`.
-    fn start_sharing(&self, device_id: String, device_name: String) -> Result<(), PairlyError>;
+    /// Again while sharing with it: change to this quality, and call `screen_started` again.
+    fn start_sharing(
+        &self,
+        device_id: String,
+        device_name: String,
+        quality: ScreenQualityData,
+    ) -> Result<(), PairlyError>;
     fn stop_sharing(&self, device_id: String);
     fn input(&self, device_id: String, input: ScreenInputData);
     /// The PC went away mid-stream.
     fn disconnected(&self, device_id: String);
 
     // Watching a PC's screen (after `Node::screen_request`).
-    /// The PC's stream starts (`width` × `height`).
-    fn viewer_started(&self, device_id: String, width: u32, height: u32);
+    /// The resolution chosen for PCs' screens watched over the internet, or on the same network
+    /// (none: automatic). After it changes, call `Node::screen_resolution_changed`.
+    fn viewer_resolution(&self, internet: bool) -> Option<u16>;
+    /// The PC's stream starts, or goes on at another size (`width` × `height`). `resizable`:
+    /// this PC follows the chosen resolution (an older Pairly doesn't).
+    fn viewer_started(&self, device_id: String, width: u32, height: u32, resizable: bool);
     /// One H.264 access unit from the PC (`key`: decoding can start here).
     fn viewer_frame(&self, device_id: String, data: Vec<u8>, key: bool);
     /// The PC's stream ended (or was refused), and why.
@@ -750,10 +788,28 @@ impl pairly_plugins::camera::CameraHost for ForeignCamera {
 }
 
 impl pairly_plugins::screen::ScreenHost for ForeignScreen {
-    fn start_sharing(&self, from: &pairly_core::PeerInfo) -> Result<(), String> {
+    fn start_sharing(
+        &self,
+        from: &pairly_core::PeerInfo,
+        quality: pairly_plugins::screen::Quality,
+    ) -> Result<(), String> {
+        let quality = ScreenQualityData {
+            short_side: quality.short_side,
+            fps: quality.fps,
+            bits_per_second: quality.kbit * 1000,
+        };
         self.0
-            .start_sharing(from.id.to_string(), from.name.clone())
+            .start_sharing(from.id.to_string(), from.name.clone(), quality)
             .map_err(|e| e.to_string())
+    }
+
+    /// A phone's screen is small: 720p is as sharp as it looks in a PC's window.
+    fn usual_resolution(&self) -> u16 {
+        720
+    }
+
+    fn resolution(&self, internet: bool) -> Option<u16> {
+        self.0.viewer_resolution(internet)
     }
 
     fn stop_sharing(&self, from: &pairly_core::PeerInfo) {
@@ -773,8 +829,12 @@ impl pairly_plugins::screen::ScreenHost for ForeignScreen {
     }
 
     fn started(&self, from: &pairly_core::PeerInfo, screen: pairly_plugins::screen::ScreenStarted) {
-        self.0
-            .viewer_started(from.id.to_string(), screen.width, screen.height);
+        self.0.viewer_started(
+            from.id.to_string(),
+            screen.width,
+            screen.height,
+            screen.resizable,
+        );
     }
 
     fn frame(&self, from: &pairly_core::PeerInfo, frame: pairly_plugins::screen::ScreenFrame) {

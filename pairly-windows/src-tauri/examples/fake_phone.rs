@@ -34,7 +34,9 @@ use pairly_plugins::notification::{
 };
 use pairly_plugins::ping::PingPlugin;
 use pairly_plugins::power::{PowerAction, PowerHost, PowerPlugin};
-use pairly_plugins::screen::{ScreenAction, ScreenFrame, ScreenHost, ScreenInput, ScreenPlugin};
+use pairly_plugins::screen::{
+    Quality, ScreenAction, ScreenFrame, ScreenHost, ScreenInput, ScreenPlugin,
+};
 use pairly_plugins::share::{ShareHost, SharePlugin, Transfer};
 use pairly_plugins::sms::{
     Attachment, Conversation, Message, OutgoingAttachment, SmsHost, SmsPlugin,
@@ -75,6 +77,8 @@ struct Phone {
     screen: OnceLock<Arc<ScreenPlugin>>,
     share: OnceLock<Arc<SharePlugin>>,
     sharing: Arc<AtomicBool>,
+    /// The quality the viewer asked for, until the test picture has it.
+    asked: Arc<Mutex<Option<Quality>>>,
     pc_commands: Mutex<Vec<CommandInfo>>,
 }
 
@@ -416,18 +420,26 @@ impl CommandHost for Phone {
 
 impl ScreenHost for Phone {
     // Sharing "our" screen: a moving test picture.
-    fn start_sharing(&self, from: &PeerInfo) -> Result<(), String> {
-        say(format!("{} wants to see this screen: sharing", from.name));
+    fn start_sharing(&self, from: &PeerInfo, quality: Quality) -> Result<(), String> {
+        say(format!(
+            "{} wants to see this screen: {quality:?}",
+            from.name
+        ));
         let Some(screen) = self.screen.get().cloned() else {
             return Err("not ready".into());
         };
-        let (peer, sharing) = (from.id, self.sharing.clone());
-        sharing.store(true, Ordering::SeqCst);
-        std::thread::spawn(move || stream_test_picture(&screen, peer, &sharing));
+        let (peer, sharing, asked) = (from.id, self.sharing.clone(), self.asked.clone());
+        *asked.lock().expect("asked") = Some(quality);
+        if !sharing.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(move || stream_test_picture(&screen, peer, &sharing, &asked));
+        }
         Ok(())
     }
     fn stop_sharing(&self, from: &PeerInfo) {
         say(format!("{} stopped watching", from.name));
+        self.sharing.store(false, Ordering::SeqCst);
+    }
+    fn disconnected(&self, _peer: DeviceId) {
         self.sharing.store(false, Ordering::SeqCst);
     }
     fn input(&self, from: &PeerInfo, input: ScreenInput) {
@@ -473,29 +485,46 @@ impl ScreenHost for Phone {
     }
 }
 
-/// A 360×640 test picture with a box going round, 20 frames a second, until stopped.
-fn stream_test_picture(screen: &ScreenPlugin, peer: DeviceId, sharing: &AtomicBool) {
-    use openh264::encoder::{Encoder, EncoderConfig, FrameType};
+/// A test picture shaped like a phone's screen, with a box going round, 20 frames a second,
+/// until stopped. It takes on each quality `asked` for.
+fn stream_test_picture(
+    screen: &ScreenPlugin,
+    peer: DeviceId,
+    sharing: &AtomicBool,
+    asked: &Mutex<Option<Quality>>,
+) {
+    use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameType};
     use openh264::formats::{RgbSliceU8, YUVBuffer};
-    let (w, h) = (360usize, 640usize);
-    let Ok(mut enc) =
-        Encoder::with_api_config(openh264::OpenH264API::from_source(), EncoderConfig::new())
-    else {
-        say("no encoder");
-        return;
-    };
-    let size = pairly_plugins::screen::ScreenStarted {
-        width: w as u32,
-        height: h as u32,
-        live: true,
-    };
-    if let Err(e) = screen.started(peer, size) {
-        say(format!("can't start: {e}"));
-        return;
-    }
-    let mut rgb = vec![0u8; w * h * 3];
+    let mut video = None;
     let mut n = 0usize;
     while sharing.load(Ordering::SeqCst) {
+        if let Some(quality) = asked.lock().expect("asked").take() {
+            let w = quality.short_side & !7;
+            let h = (w * 20 / 9) & !7;
+            let config = EncoderConfig::new().bitrate(BitRate::from_bps(quality.kbit * 1000));
+            let Ok(enc) = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+            else {
+                say("no encoder");
+                return;
+            };
+            let started = pairly_plugins::screen::ScreenStarted {
+                width: w,
+                height: h,
+                live: true,
+                resizable: true,
+            };
+            if let Err(e) = screen.started(peer, started) {
+                say(format!("can't start: {e}"));
+                return;
+            }
+            let (w, h) = (w as usize, h as usize);
+            video = Some((enc, w, h, vec![0u8; w * h * 3]));
+            n = 0;
+        }
+        let Some((enc, w, h, rgb)) = &mut video else {
+            return;
+        };
+        let (w, h) = (*w, *h);
         for y in 0..h {
             for x in 0..w {
                 let o = (y * w + x) * 3;
@@ -511,7 +540,7 @@ fn stream_test_picture(screen: &ScreenPlugin, peer: DeviceId, sharing: &AtomicBo
                 rgb[o..o + 3].copy_from_slice(&[255, 255, 255]);
             }
         }
-        let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(&rgb, (w, h)));
+        let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(rgb, (w, h)));
         if n.is_multiple_of(60) {
             enc.force_intra_frame();
         }
@@ -520,17 +549,13 @@ fn stream_test_picture(screen: &ScreenPlugin, peer: DeviceId, sharing: &AtomicBo
                 let key = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
                 let data = stream.to_vec();
                 if !data.is_empty() {
-                    let behind = screen
-                        .frame(
-                            peer,
-                            &ScreenFrame {
-                                data,
-                                key,
-                                config: false,
-                            },
-                        )
-                        .unwrap_or(false);
-                    if behind {
+                    let frame = ScreenFrame {
+                        data,
+                        key,
+                        config: false,
+                    };
+                    let feedback = screen.frame(peer, &frame).unwrap_or_default();
+                    if feedback.key_frame {
                         enc.force_intra_frame();
                     }
                 }
@@ -592,6 +617,7 @@ async fn main() -> anyhow::Result<()> {
         screen: OnceLock::new(),
         share: OnceLock::new(),
         sharing: Arc::new(AtomicBool::new(false)),
+        asked: Arc::default(),
         pc_commands: Mutex::new(Vec::new()),
     });
     let notifications = NotificationPlugin::new(phone.clone());

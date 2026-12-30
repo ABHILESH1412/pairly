@@ -2,32 +2,38 @@
 //! in-memory network.
 #![allow(clippy::unwrap_used)] // test helpers
 
+use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pairly_core::memory::MemoryNetwork;
-use pairly_core::{DeviceType, NodeConfig, NodeEvent, PairlyNode, PeerInfo};
+use pairly_core::{DeviceId, DeviceType, NodeConfig, NodeEvent, PairlyNode, PeerInfo, Registry};
+use pairly_crypto::FileKeyStore;
 use pairly_plugins::input::{ButtonAction, Modifiers, MouseButton, SpecialKey};
 use pairly_plugins::screen::{
-    ScreenAction, ScreenAudio, ScreenFrame, ScreenHost, ScreenInput, ScreenKey, ScreenPlugin,
-    ScreenStarted, TouchAction,
+    Quality, ScreenAction, ScreenAudio, ScreenFrame, ScreenHost, ScreenInput, ScreenKey,
+    ScreenPlugin, ScreenStarted, TouchAction,
 };
 use tokio::sync::mpsc;
 
 #[derive(Debug, PartialEq)]
 enum Call {
-    StartSharing,
+    StartSharing(Quality),
     StopSharing,
     Input(ScreenInput),
-    Started(u32, u32, bool),
+    Started(ScreenStarted),
     Frame(usize, bool),
     Audio(u32, u8, usize),
     Stopped(String),
+    Disconnected,
 }
 
 struct Host {
     calls: Mutex<mpsc::UnboundedSender<Call>>,
     refuse: bool,
+    /// What its user chose for watching (0: automatic).
+    resolution: Arc<AtomicU16>,
 }
 
 impl Host {
@@ -37,12 +43,19 @@ impl Host {
 }
 
 impl ScreenHost for Host {
-    fn start_sharing(&self, _: &PeerInfo) -> Result<(), String> {
+    fn start_sharing(&self, _: &PeerInfo, quality: Quality) -> Result<(), String> {
         if self.refuse {
             return Err("the user said no".into());
         }
-        self.call(Call::StartSharing);
+        self.call(Call::StartSharing(quality));
         Ok(())
+    }
+    fn usual_resolution(&self) -> u16 {
+        720
+    }
+    fn resolution(&self, internet: bool) -> Option<u16> {
+        assert!(!internet, "the test network is a local one");
+        Some(self.resolution.load(Ordering::SeqCst)).filter(|r| *r != 0)
     }
     fn stop_sharing(&self, _: &PeerInfo) {
         self.call(Call::StopSharing);
@@ -51,7 +64,7 @@ impl ScreenHost for Host {
         self.call(Call::Input(input));
     }
     fn started(&self, _: &PeerInfo, s: ScreenStarted) {
-        self.call(Call::Started(s.width, s.height, s.live));
+        self.call(Call::Started(s));
     }
     fn frame(&self, _: &PeerInfo, f: ScreenFrame) {
         self.call(Call::Frame(f.data.len(), f.key));
@@ -62,12 +75,16 @@ impl ScreenHost for Host {
     fn stopped(&self, _: &PeerInfo, reason: &str) {
         self.call(Call::Stopped(reason.to_owned()));
     }
+    fn disconnected(&self, _: DeviceId) {
+        self.call(Call::Disconnected);
+    }
 }
 
 struct Side {
     node: PairlyNode,
     screen: Arc<ScreenPlugin>,
     calls: mpsc::UnboundedReceiver<Call>,
+    resolution: Arc<AtomicU16>,
 }
 
 impl Side {
@@ -77,24 +94,55 @@ impl Side {
             .expect("call in time")
             .unwrap()
     }
+
+    /// Wait until it's connected to `peer`, or not any more.
+    async fn linked(&self, peer: DeviceId, linked: bool) {
+        let linked_now = || {
+            let devices = self.node.devices().unwrap();
+            devices.iter().any(|d| d.id == peer && d.link.is_some())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while linked_now() != linked {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("link in time");
+    }
 }
 
 async fn start(net: &MemoryNetwork, addr: &str, refuse: bool) -> Side {
+    start_stored(net, addr, refuse, None).await
+}
+
+/// With its identity and paired devices kept in `storage`, if any.
+async fn start_stored(
+    net: &MemoryNetwork,
+    addr: &str,
+    refuse: bool,
+    storage: Option<&Path>,
+) -> Side {
     let (tx, calls) = mpsc::unbounded_channel();
+    let resolution = Arc::<AtomicU16>::default();
     let screen = ScreenPlugin::new(Arc::new(Host {
         calls: Mutex::new(tx),
         refuse,
+        resolution: resolution.clone(),
     }));
-    let node = PairlyNode::builder(NodeConfig::new(addr, DeviceType::Phone))
+    let mut builder = PairlyNode::builder(NodeConfig::new(addr, DeviceType::Phone))
         .transport(net.transport(addr))
-        .plugin(screen.clone())
-        .start()
-        .await
-        .unwrap();
+        .plugin(screen.clone());
+    if let Some(dir) = storage {
+        builder = builder
+            .keystore(Arc::new(FileKeyStore::new(dir.join("identity.key"))))
+            .registry(Registry::open(&dir.join("registry.db")).unwrap());
+    }
+    let node = builder.start().await.unwrap();
     Side {
         node,
         screen,
         calls,
+        resolution,
     }
 }
 
@@ -127,15 +175,18 @@ async fn share_watch_control_and_stop() {
     let (phone_id, pc_id) = (phone.node.device_id(), pc.node.device_id());
 
     pc.screen.request(phone_id, ScreenAction::Start).unwrap();
-    assert_eq!(phone.next().await, Call::StartSharing);
+    // No resolution was chosen: the sharer's own.
+    let usual = Quality::new(None, 720, false);
+    assert_eq!(phone.next().await, Call::StartSharing(usual));
 
     let size = ScreenStarted {
         width: 720,
         height: 1600,
         live: true,
+        resizable: true,
     };
     phone.screen.started(pc_id, size).unwrap();
-    assert_eq!(pc.next().await, Call::Started(720, 1600, true));
+    assert_eq!(pc.next().await, Call::Started(size));
     let frame = |len, key, config| ScreenFrame {
         data: vec![7; len],
         key,
@@ -362,6 +413,206 @@ async fn a_pc_controls_another_pcs_screen() {
             )
             .is_err()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_resolution_changes_while_watching() {
+    let net = MemoryNetwork::new();
+    let mut shared = start(&net, "shared", false).await;
+    let mut viewer = start(&net, "viewer", false).await;
+    pair(&shared, &viewer).await;
+    let (id, viewer_id) = (shared.node.device_id(), viewer.node.device_id());
+    let choose = |side: &Side, resolution| {
+        side.resolution.store(resolution, Ordering::SeqCst);
+        side.screen.resolution_changed();
+    };
+    let wanted = |resolution| Call::StartSharing(Quality::new(Some(resolution), 720, false));
+
+    // Chosen before watching anything: asked for from the start.
+    choose(&viewer, 480);
+    viewer.screen.request(id, ScreenAction::Start).unwrap();
+    assert_eq!(shared.next().await, wanted(480));
+    let mut size = ScreenStarted {
+        width: 848,
+        height: 480,
+        live: false,
+        resizable: true,
+    };
+    shared.screen.started(viewer_id, size).unwrap();
+    assert_eq!(viewer.next().await, Call::Started(size));
+
+    // Another one while watching: the stream changes, and goes on from a key frame.
+    let frame = |len, key| ScreenFrame {
+        data: vec![7; len],
+        key,
+        config: false,
+    };
+    shared.screen.frame(viewer_id, &frame(9, true)).unwrap();
+    assert_eq!(viewer.next().await, Call::Frame(9, true));
+    choose(&viewer, 1080);
+    assert_eq!(shared.next().await, wanted(1080));
+    (size.width, size.height) = (1920, 1080);
+    shared.screen.started(viewer_id, size).unwrap();
+    let feedback = shared.screen.frame(viewer_id, &frame(5, false)).unwrap();
+    assert!(
+        feedback.key_frame,
+        "a picture that builds on the old stream isn't sent"
+    );
+    shared.screen.frame(viewer_id, &frame(20, true)).unwrap();
+    assert_eq!(viewer.next().await, Call::Started(size));
+    assert_eq!(viewer.next().await, Call::Frame(20, true));
+
+    // The same again: nothing to ask. One picked before the last stream began: asked then.
+    choose(&viewer, 1080);
+    viewer.resolution.store(360, Ordering::SeqCst);
+    shared.screen.started(viewer_id, size).unwrap();
+    assert_eq!(viewer.next().await, Call::Started(size));
+    assert_eq!(shared.next().await, wanted(360));
+
+    // An older Pairly isn't asked again: its user might be, each time.
+    size.resizable = false;
+    shared.screen.started(viewer_id, size).unwrap();
+    assert_eq!(viewer.next().await, Call::Started(size));
+    choose(&viewer, 720);
+    viewer.screen.request(id, ScreenAction::Stop).unwrap();
+    assert_eq!(shared.next().await, Call::StopSharing);
+
+    // Not watching any more: it's only remembered.
+    choose(&viewer, 480);
+    viewer.screen.request(id, ScreenAction::Start).unwrap();
+    assert_eq!(shared.next().await, wanted(480));
+}
+
+/// A screen being shared by `shared` with `viewer`, both of whom know it.
+async fn sharing(net: &MemoryNetwork, viewers: Option<&Path>) -> (Side, Side) {
+    let mut shared = start(net, "shared", false).await;
+    let mut viewer = start_stored(net, "viewer", false, viewers).await;
+    pair(&shared, &viewer).await;
+    let (id, viewer_id) = (shared.node.device_id(), viewer.node.device_id());
+    viewer.screen.request(id, ScreenAction::Start).unwrap();
+    assert!(matches!(shared.next().await, Call::StartSharing(_)));
+    let size = ScreenStarted {
+        width: 1280,
+        height: 720,
+        live: false,
+        resizable: true,
+    };
+    shared.screen.started(viewer_id, size).unwrap();
+    assert_eq!(viewer.next().await, Call::Started(size));
+    let first = ScreenFrame {
+        data: vec![7; 10],
+        key: true,
+        config: false,
+    };
+    shared.screen.frame(viewer_id, &first).unwrap();
+    assert_eq!(viewer.next().await, Call::Frame(10, true));
+    (shared, viewer)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_gap_in_the_link_doesnt_end_the_stream() {
+    let net = MemoryNetwork::new();
+    let (mut shared, mut viewer) = sharing(&net, None).await;
+    let (id, viewer_id) = (shared.node.device_id(), viewer.node.device_id());
+    let frame = |len, key| ScreenFrame {
+        data: vec![7; len],
+        key,
+        config: false,
+    };
+    net.set_reachable("viewer", false).await;
+    shared.linked(viewer_id, false).await;
+    viewer.linked(id, false).await;
+    assert!(shared.screen.frame(viewer_id, &frame(20, false)).is_err());
+    net.set_reachable("viewer", true).await;
+    // The recorder went on, and makes a key frame when asked: the stream resumes from there.
+    let resumed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let feedback = shared.screen.frame(viewer_id, &frame(30, false));
+            if feedback.is_ok_and(|f| f.key_frame) {
+                let _ = shared.screen.frame(viewer_id, &frame(40, true));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if let Ok(call) = viewer.calls.try_recv() {
+                break call;
+            }
+        }
+    });
+    assert_eq!(
+        resumed.await.expect("resumed in time"),
+        Call::Frame(40, true)
+    );
+
+    // What's said during a gap arrives after it: the viewer's window was closed.
+    net.set_reachable("viewer", false).await;
+    viewer.linked(id, false).await;
+    viewer.screen.request(id, ScreenAction::Stop).unwrap();
+    net.set_reachable("viewer", true).await;
+    assert_eq!(shared.next().await, Call::StopSharing);
+}
+
+/// Unpaired in the middle of it: the sharing ends at once. The viewer, who isn't told, gives
+/// up when the gap gets too long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_ends_with_its_device() {
+    let net = MemoryNetwork::new();
+    let (mut shared, mut viewer) = sharing(&net, None).await;
+    let (id, viewer_id) = (shared.node.device_id(), viewer.node.device_id());
+    let unpaired = std::time::Instant::now();
+    shared.node.unpair(viewer_id).unwrap();
+    assert_eq!(shared.next().await, Call::Disconnected);
+    assert!(unpaired.elapsed() < Duration::from_secs(2));
+    viewer.linked(id, false).await;
+    assert!(
+        viewer.calls.try_recv().is_err(),
+        "it may be back any moment"
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(viewer.next().await, Call::Disconnected);
+}
+
+/// A device that comes back restarted isn't sharing (or watching) any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_ends_the_stream() {
+    let net = MemoryNetwork::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut shared, viewer) = sharing(&net, Some(dir.path())).await;
+    let viewer_id = viewer.node.device_id();
+    let left = std::time::Instant::now();
+    viewer.node.shutdown().await;
+    drop(viewer);
+    let again = start_stored(&net, "viewer", false, Some(dir.path())).await;
+    assert_eq!(again.node.device_id(), viewer_id);
+    assert_eq!(shared.next().await, Call::Disconnected);
+    assert!(left.elapsed() < Duration::from_secs(5), "not just the gap");
+}
+
+/// Paused and resumed right away: the stream ends on the other side too, for which the link was
+/// only gone for a moment. Watching again works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_pause_ends_the_stream_on_both_sides() {
+    for by_viewer in [true, false] {
+        let net = MemoryNetwork::new();
+        let (mut shared, mut viewer) = sharing(&net, None).await;
+        let (id, viewer_id) = (shared.node.device_id(), viewer.node.device_id());
+        let (node, other) = if by_viewer {
+            (&viewer.node, id)
+        } else {
+            (&shared.node, viewer_id)
+        };
+        let paused = std::time::Instant::now();
+        node.set_paused(other, true).await.unwrap();
+        node.set_paused(other, false).await.unwrap();
+        assert_eq!(shared.next().await, Call::Disconnected);
+        assert_eq!(viewer.next().await, Call::Disconnected);
+        assert!(
+            paused.elapsed() < Duration::from_secs(5),
+            "not just the gap"
+        );
+
+        viewer.linked(id, true).await;
+        viewer.screen.request(id, ScreenAction::Start).unwrap();
+        while !matches!(shared.next().await, Call::StartSharing(_)) {}
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

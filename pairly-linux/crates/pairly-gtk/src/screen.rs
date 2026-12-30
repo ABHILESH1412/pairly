@@ -3,8 +3,10 @@
 //!
 //! pairlyd starts this when you ask to see a device's screen. It writes the stream on stdin as
 //! messages `[kind u8][length u32 BE][payload]`:
-//! - 1 started: `[width u32][height u32][live u8]` (live 1: a phone that takes touches as they
-//!   happen; again after the phone turns, or when a stopped sharing starts over);
+//! - 1 started: `[width u32][height u32][live u8][resizable u8][resolution u16]` (live 1: a
+//!   phone that takes touches as they happen; resizable 1: the device follows the resolution
+//!   picked here, which is the last number, 0 for automatic); again after the phone turns, the
+//!   resolution changes, or a stopped sharing starts over;
 //! - 2 frame: `[flags u8][H.264 access unit]` (flag 1: key frame);
 //! - 3 stopped: the reason, UTF-8;
 //! - 4 sound: `[rate u32][channels u8][16-bit samples]`, played as it comes.
@@ -17,8 +19,9 @@
 //! mouse and keyboard:
 //! `move x y`, `button left|right|middle press|release x y`, `wheel dx dy`,
 //! `combo <ctrl+alt+shift+super or -> [key <name>|text <text>]` and, in Control mode,
-//! `gesture <fingers> left|right|up|down`. `start` asks to share again after it stopped, and
-//! `stop` ends it. Closing the window ends the stream.
+//! `gesture <fingers> left|right|up|down`. `resolution auto|1080|720|480|360` picks another
+//! one, `start` asks to share again after it stopped, and `stop` ends it. Closing the window
+//! ends the stream.
 //!
 //! Control mode (another PC): this desktop's own shortcuts and touchpad gestures (Super+E,
 //! Alt+Tab, a 4-finger swipe…) go to the other PC too. It's on while the toggle is, or while
@@ -82,10 +85,131 @@ impl Control {
     }
 }
 
+/// The stream starts, or goes on differently.
+struct Started {
+    width: u32,
+    height: u32,
+    /// The phone takes touches live.
+    live: bool,
+    /// The device follows the resolution picked here (an older Pairly doesn't).
+    resizable: bool,
+    /// The one picked (0: automatic).
+    resolution: u16,
+}
+
+impl Started {
+    fn read(body: &[u8]) -> Option<Self> {
+        let number = |at: usize| {
+            body.get(at..at + 4)?
+                .try_into()
+                .ok()
+                .map(u32::from_be_bytes)
+        };
+        Some(Self {
+            width: number(0)?,
+            height: number(4)?,
+            live: body.get(8) == Some(&1),
+            resizable: body.get(9) == Some(&1),
+            resolution: body
+                .get(10..12)
+                .map_or(0, |b| u16::from_be_bytes([b[0], b[1]])),
+        })
+    }
+}
+
 enum Msg {
-    /// Width, height, and whether the phone takes touches live.
-    Started(u32, u32, bool),
+    Started(Started),
     Stopped(String),
+}
+
+/// The menu that picks the picture's resolution.
+#[derive(Clone)]
+struct ResolutionMenu {
+    button: gtk::MenuButton,
+    /// The one picked, by name.
+    picked: gtk::gio::SimpleAction,
+    /// The other device's name.
+    device: String,
+}
+
+/// Its choices: what they're called to pairlyd, on the button and in the menu. The names are
+/// the picture's shorter side in pixels.
+const RESOLUTIONS: [(&str, &str, &str); 5] = [
+    ("auto", "Auto", "Automatic"),
+    ("1080", "1080p", "1080p (sharpest)"),
+    ("720", "720p", "720p"),
+    ("480", "480p", "480p"),
+    ("360", "360p", "360p (least data)"),
+];
+
+impl ResolutionMenu {
+    fn new(window: &adw::Window, device: &str) -> Self {
+        let menu = gtk::gio::Menu::new();
+        for (name, _, label) in RESOLUTIONS {
+            menu.append(Some(label), Some(&format!("screen.resolution::{name}")));
+        }
+        let button = gtk::MenuButton::builder()
+            .label("Auto")
+            .menu_model(&menu)
+            .focusable(false)
+            .focus_on_click(false)
+            .sensitive(false)
+            .tooltip_text("Resolution")
+            .build();
+        let picked = gtk::gio::SimpleAction::new_stateful(
+            "resolution",
+            Some(gtk::glib::VariantTy::STRING),
+            &"auto".to_variant(),
+        );
+        picked.connect_activate({
+            let button = button.clone();
+            move |action, name| {
+                let Some(name) = name.and_then(gtk::glib::Variant::str) else {
+                    return;
+                };
+                if action.state().as_ref().and_then(gtk::glib::Variant::str) != Some(name) {
+                    show_picked(action, &button, name);
+                    emit(&format!("resolution {name}"));
+                }
+            }
+        });
+        let actions = gtk::gio::SimpleActionGroup::new();
+        actions.add_action(&picked);
+        window.insert_action_group("screen", Some(&actions));
+        Self {
+            button,
+            picked,
+            device: device.to_owned(),
+        }
+    }
+
+    /// What the stream is like now.
+    fn started(&self, screen: &Started) {
+        let name = match screen.resolution {
+            0 => "auto".to_owned(),
+            r => r.to_string(),
+        };
+        show_picked(&self.picked, &self.button, &name);
+        self.button.set_sensitive(screen.resizable);
+        let (width, height) = (screen.width, screen.height);
+        self.button.set_tooltip_text(Some(&if screen.resizable {
+            format!("Resolution (now {width}×{height})")
+        } else {
+            let device = &self.device;
+            format!("Update Pairly on {device} to choose the resolution (now {width}×{height})")
+        }));
+    }
+
+    /// Whether it's open: the keyboard is the menu's then.
+    fn is_open(&self) -> bool {
+        self.button.is_active()
+    }
+}
+
+fn show_picked(picked: &gtk::gio::SimpleAction, button: &gtk::MenuButton, name: &str) {
+    let short = RESOLUTIONS.iter().find(|(n, ..)| *n == name);
+    button.set_label(short.map_or("Auto", |(_, short, _)| short));
+    picked.set_state(&name.to_variant());
 }
 
 /// One line to pairlyd. A closed stdout means pairlyd is gone; quit then.
@@ -202,7 +326,7 @@ pub fn run(title: &str, pc: bool) {
     }
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
-    // Control mode and full screen (another PC only).
+    // Control mode and full screen (another PC only), and the resolution.
     let control_toggle = gtk::ToggleButton::builder()
         .icon_name("input-keyboard-symbolic")
         .tooltip_text(
@@ -249,6 +373,8 @@ pub fn run(title: &str, pc: bool) {
         .default_height(height)
         .content(&view)
         .build();
+    let resolution = ResolutionMenu::new(&window, title);
+    header.pack_end(&resolution.button);
 
     // The video's size, for mapping the pointer onto it.
     let video = Rc::new(Cell::new((0_u32, 0_u32)));
@@ -277,9 +403,9 @@ pub fn run(title: &str, pc: bool) {
             let control = control.clone();
             move |w| control.set(w.is_fullscreen())
         });
-        connect_pc_input(&picture, &window, &video, &control);
+        connect_pc_input(&picture, &window, &video, &control, &resolution);
     } else {
-        connect_input(&picture, &window, &video, &live);
+        connect_input(&picture, &window, &video, &live, &resolution);
     }
 
     let main_loop = gtk::glib::MainLoop::new(None, false);
@@ -337,10 +463,12 @@ pub fn run(title: &str, pc: bool) {
         async move {
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    Msg::Started(w, h, takes_live) => {
+                    Msg::Started(screen) => {
                         waiting_since.set(0);
+                        resolution.started(&screen);
+                        let (w, h) = (screen.width, screen.height);
                         let (old_w, old_h) = video.replace((w, h));
-                        live.set(takes_live);
+                        live.set(screen.live);
                         // Shaped like the screen, at first and when it turns; otherwise the
                         // window stays as big as it was made.
                         let reshape = old_w == 0 || (old_w > old_h) != (w > h);
@@ -406,11 +534,10 @@ fn read_stream(src: &gstreamer_app::AppSrc, tx: &relm4::Sender<Msg>) {
             break;
         }
         match head[0] {
-            1 if body.len() >= 8 => {
-                let w = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-                let h = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-                let live = body.get(8) == Some(&1);
-                tx.send(Msg::Started(w, h, live)).ok();
+            1 => {
+                if let Some(screen) = Started::read(&body) {
+                    tx.send(Msg::Started(screen)).ok();
+                }
             }
             2 if !body.is_empty() => {
                 let mut buffer = gstreamer::Buffer::from_mut_slice(body.split_off(1));
@@ -434,6 +561,7 @@ fn read_stream(src: &gstreamer_app::AppSrc, tx: &relm4::Sender<Msg>) {
                     .as_ref()
                     .is_none_or(|s| (s.rate, s.channels) != (rate, channels))
                 {
+                    // (On a slower link it comes with fewer samples.)
                     sound = Sound::new(rate, channels);
                 }
                 if let Some(s) = &sound {
@@ -444,9 +572,6 @@ fn read_stream(src: &gstreamer_app::AppSrc, tx: &relm4::Sender<Msg>) {
             }
             _ => {}
         }
-    }
-    if let Some(s) = sound {
-        let _ = s.pipeline.set_state(gstreamer::State::Null);
     }
     let _ = src.end_of_stream();
     tx.send(Msg::Stopped("the connection closed".into())).ok();
@@ -484,6 +609,12 @@ impl Sound {
             src,
             pipeline,
         })
+    }
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gstreamer::State::Null);
     }
 }
 
@@ -527,6 +658,7 @@ fn connect_input(
     window: &adw::Window,
     video: &Rc<Cell<(u32, u32)>>,
     live: &Rc<Cell<bool>>,
+    menu: &ResolutionMenu,
 ) {
     connect_finger(picture, video, live);
 
@@ -581,8 +713,11 @@ fn connect_input(
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
-        let (live, picture) = (live.clone(), picture.clone());
+        let (live, picture, menu) = (live.clone(), picture.clone(), menu.clone());
         move |_, key, _, state| {
+            if menu.is_open() {
+                return gtk::glib::Propagation::Proceed;
+            }
             if is_paste(key, state) {
                 paste(&picture.clipboard());
                 return gtk::glib::Propagation::Stop;
@@ -879,6 +1014,7 @@ fn connect_pc_input(
     window: &adw::Window,
     video: &Rc<Cell<(u32, u32)>>,
     control: &Rc<Control>,
+    menu: &ResolutionMenu,
 ) {
     // On the video, held to its edges (a drag may go past them).
     let point = {
@@ -966,8 +1102,12 @@ fn connect_pc_input(
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
         let (lone_super, release) = (lone_super.clone(), release.clone());
+        let menu = menu.clone();
         move |_, key, _, state| {
             use gtk::gdk::Key;
+            if menu.is_open() {
+                return gtk::glib::Propagation::Proceed;
+            }
             release.borrow_mut().pressed(key);
             let is_super = matches!(key, Key::Super_L | Key::Super_R);
             lone_super.set(is_super);
@@ -1129,6 +1269,20 @@ mod tests {
         assert!(!c.released(Key::Control_L));
         c.pressed(Key::Alt_R);
         assert!(!c.released(Key::Alt_R));
+    }
+
+    #[test]
+    fn the_stream_says_what_it_is() {
+        let numbers = [1920_u32, 1080].map(u32::to_be_bytes).concat();
+        let screen = Started::read(&[&numbers[..], &[0, 1, 2, 0xd0]].concat()).expect("reads");
+        assert_eq!((screen.width, screen.height), (1920, 1080));
+        assert!(!screen.live && screen.resizable);
+        assert_eq!(screen.resolution, 720);
+        // From a pairlyd that is still running from before the update.
+        let screen = Started::read(&[&numbers[..], &[1]].concat()).expect("reads");
+        assert!(screen.live && !screen.resizable);
+        assert_eq!(screen.resolution, 0);
+        assert!(Started::read(&numbers[..7]).is_none());
     }
 
     #[test]

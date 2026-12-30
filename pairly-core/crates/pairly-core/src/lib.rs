@@ -28,7 +28,7 @@ pub use platform::{NullPlatform, PeerInfo, Platform};
 pub use plugin::{Plugin, PluginCtx};
 pub use qr::QrInvite;
 pub use registry::Registry;
-pub use session::{OutboundPacket, Priority, SessionConfig};
+pub use session::{Flow, OutboundPacket, Priority, SessionConfig};
 pub use transport::{
     KnownAddresses, PairedPeer, PeerCandidate, Transport, TransportEvent, TransportKind,
 };

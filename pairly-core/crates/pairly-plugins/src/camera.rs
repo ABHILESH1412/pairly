@@ -203,8 +203,9 @@ impl Plugin for CameraPlugin {
     }
 
     async fn on_connected(&self, ctx: &PluginCtx) {
-        // A session that moved off the LAN mid-stream ends it on both sides.
-        if !is_local(ctx.transport()) {
+        // A session that moved off the LAN mid-stream ends it on both sides. (No link at all:
+        // it's gone again already, and the next one is still to come.)
+        if ctx.transport().is_some_and(|t| !is_local(Some(t))) {
             let from = ctx.peer_info();
             self.host.stop_camera(&from);
             self.host

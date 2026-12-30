@@ -16,7 +16,6 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
-import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
@@ -145,11 +144,12 @@ private class Session(socket: Socket, private val key: KeyPair) {
                 when (kind) {
                     HelperProtocol.PROVE -> wire.send(HelperProtocol.PROOF, prove(body))
                     HelperProtocol.START -> {
-                        stopRecording()
+                        recorder?.finish()
                         // A phone asleep would only show black.
                         input.execute { Input.wake() }
                         recorder = Recorder(wire, b.int, b.int, b.int).also { it.start() }
-                        sound = Sound(wire).also { it.start() }
+                        // (The sound just goes on when only the video changes.)
+                        sound = sound ?: Sound(wire).also { it.start() }
                     }
                     HelperProtocol.STOP -> stopRecording()
                     HelperProtocol.QUIT -> {
@@ -157,6 +157,7 @@ private class Session(socket: Socket, private val key: KeyPair) {
                         exitProcess(0)
                     }
                     HelperProtocol.KEY_FRAME -> recorder?.keyFrame()
+                    HelperProtocol.BIT_RATE -> recorder?.setBitRate(b.int)
                     HelperProtocol.TAP -> { val (x, y) = b.float to b.float; input.execute { Input.stroke(listOf(x to y), 40) } }
                     HelperProtocol.LONG_PRESS -> { val (x, y) = b.float to b.float; input.execute { Input.stroke(listOf(x to y), 650) } }
                     HelperProtocol.SWIPE -> {
@@ -351,7 +352,7 @@ private object Screen {
 private class Recorder(
     private val wire: HelperProtocol.Wire,
     private val maxSide: Int,
-    private val bitRate: Int,
+    @Volatile private var bitRate: Int,
     private val frameRate: Int,
 ) : Thread("pairly-recorder") {
     @Volatile
@@ -366,7 +367,13 @@ private class Recorder(
     }
 
     fun keyFrame() {
-        runCatching { codec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+        codec?.makeKeyFrame()
+    }
+
+    /** From now on, also when the video starts over. */
+    fun setBitRate(bits: Int) {
+        bitRate = bits
+        codec?.setBitRate(bits)
     }
 
     /** Android's own encoder instead of the phone's hardware one (busy, or failed). */
@@ -402,13 +409,15 @@ private class Recorder(
     /** Record until stopped or the screen's size changes. */
     private fun record() {
         val (dw, dh) = Screen.size()
-        val scale = minOf(1f, maxSide.toFloat() / maxOf(dw, dh))
-        val w = (dw * scale).toInt() / 8 * 8
-        val h = (dh * scale).toInt() / 8 * 8
+        val encoder = encoder()
+        // In software, a sharper video would crawl.
+        val (w, h) = VideoSize.fit(dw, dh, if (software) minOf(maxSide, SOFTWARE_SIDE) else maxSide, encoder)
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
+            // The display may well show 120 a second.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, frameRate.toFloat())
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             // Each picture out as soon as it's in: this is for touching, not for watching later.
             setInteger(MediaFormat.KEY_LATENCY, 1)
@@ -416,7 +425,6 @@ private class Recorder(
             // Repeat the last picture when nothing changes, so a still screen keeps flowing.
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
         }
-        val encoder = encoder()
         codec = encoder
         val surface: Surface
         try {
@@ -469,6 +477,11 @@ private class Recorder(
             surface.release()
             codec = null
         }
+    }
+
+    private companion object {
+        /** About 720p. */
+        const val SOFTWARE_SIDE = 1600
     }
 }
 

@@ -37,6 +37,7 @@ enigo = "0.5"
 # Pasting copied JPEG, GIF, WebP and BMP files (Tauri already brings the crate).
 image = { version = "0.25", default-features = false, features = ["jpeg", "gif", "webp", "bmp"] }
 openh264 = "0.9"
+openh264-sys2 = "0.9"
 png = "0.17"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 serde = { version = "1", features = ["derive"] }

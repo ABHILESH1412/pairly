@@ -1,8 +1,9 @@
 // A phone's (or another PC's) screen: its H.264 video, decoded on the GPU (WebCodecs), and what
 // you do here sent back: taps, swipes, keys and text to a phone; the mouse and keyboard as they
 // are to a PC. Messages from the backend: [kind][payload],
-// kind 1 started [width u32][height u32][live u8: a phone that takes touches as they happen], 2 frame [flags][access unit] (flag 1 key frame,
-// 2 codec setup), 3 stopped [reason].
+// kind 1 started [width u32][height u32][live u8: a phone that takes touches as they happen]
+// [resizable u8: it follows the resolution picked here][resolution u16: that one, 0 automatic],
+// 2 frame [flags][access unit] (flag 1 key frame, 2 codec setup), 3 stopped [reason].
 
 const tauri = window.__TAURI__;
 const invoke = (cmd, args) => tauri.core.invoke(cmd, args);
@@ -63,14 +64,19 @@ function codecOf(data) {
   return `avc1.${hex(data[s + 1])}${hex(data[s + 2])}${hex(data[s + 3])}`;
 }
 
+/** The canvas takes the video's size, and the room its shape allows on the page. */
+function resizeCanvas(width, height) {
+  if (canvas.width === width && canvas.height === height) return;
+  canvas.width = width;
+  canvas.height = height;
+  canvas.style.setProperty("--shape", width / height);
+}
+
 function newDecoder(codec) {
   decoder?.close?.();
   decoder = new VideoDecoder({
     output: (frame) => {
-      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-        canvas.width = frame.displayWidth;
-        canvas.height = frame.displayHeight;
-      }
+      resizeCanvas(frame.displayWidth, frame.displayHeight);
       ctx.drawImage(frame, 0, 0);
       frame.close();
       if (canvas.classList.contains("idle")) {
@@ -167,6 +173,72 @@ for (const type of ["pointerdown", "keydown"]) {
   window.addEventListener(type, () => sound.context?.resume().catch(() => {}), true);
 }
 
+/** The button that picks the picture's resolution, and its list. */
+const resolution = {
+  button: document.getElementById("resolution"),
+  list: document.getElementById("choices"),
+  backdrop: document.getElementById("backdrop"),
+  picked: 0,
+  // By the picture's shorter side in pixels; 0: automatic.
+  CHOICES: [[0, "Automatic"], [1080, "1080p (sharpest)"], [720, "720p"], [480, "480p"], [360, "360p (least data)"]],
+
+  setUp() {
+    for (const [value, label] of this.CHOICES) {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.dataset.value = value;
+      b.setAttribute("role", "menuitemradio");
+      b.addEventListener("click", () => this.pick(value));
+      this.list.append(b);
+    }
+    this.button.addEventListener("click", () => this.open(this.list.hidden));
+    this.backdrop.addEventListener("click", () => this.open(false));
+    window.addEventListener("blur", () => this.open(false));
+    // The mouse is the list's while it's open. The keyboard stays with the screen being
+    // watched; only Escape closes the list first.
+    for (const b of [this.button, ...this.list.children]) b.tabIndex = -1;
+    for (const box of [this.button, this.list, this.backdrop]) box.addEventListener("mousedown", (e) => e.preventDefault());
+    for (const box of [this.list, this.backdrop]) box.addEventListener("mousemove", (e) => e.stopPropagation());
+    window.addEventListener("keydown", (e) => {
+      if (this.list.hidden || e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      this.open(false);
+    }, true);
+    this.show();
+  },
+
+  open(on) {
+    this.list.hidden = this.backdrop.hidden = !on;
+    this.button.classList.toggle("on", on);
+  },
+
+  show() {
+    this.button.textContent = this.picked ? `${this.picked}p` : "Auto";
+    for (const b of this.list.children) b.setAttribute("aria-checked", String(+b.dataset.value === this.picked));
+  },
+
+  pick(value) {
+    this.open(false);
+    if (value === this.picked) return;
+    this.picked = value;
+    this.show();
+    invoke("screen_resolution", { id, resolution: value || null }).catch((e) => console.warn("resolution", e));
+  },
+
+  /** The stream started, or goes on differently. */
+  started(width, height, resizable, picked) {
+    this.picked = picked;
+    this.show();
+    this.button.disabled = !resizable;
+    if (!resizable) this.open(false);
+    this.button.title = resizable
+      ? `Resolution (now ${width}×${height})`
+      : `Update Pairly on ${name} to choose the resolution (now ${width}×${height})`;
+  },
+};
+resolution.setUp();
+
 /** Whether the phone takes touches, scrolling and shortcuts as they happen. */
 let live = false;
 /** Another PC: turns Control mode on when its screen first shows (once; see controlMode). */
@@ -176,17 +248,23 @@ function onMessage(msg) {
   const bytes = msg instanceof ArrayBuffer ? new Uint8Array(msg) : new Uint8Array(msg);
   if (!bytes.length) return;
   const kind = bytes[0];
-  if (kind === 1 && bytes.length >= 9) {
+  if (kind === 1 && bytes.length >= 13) {
     const view = new DataView(bytes.buffer, bytes.byteOffset);
-    canvas.width = view.getUint32(1);
-    canvas.height = view.getUint32(5);
+    const width = view.getUint32(1), height = view.getUint32(5);
     live = bytes[9] === 1;
+    resolution.started(width, height, bytes[10] === 1, view.getUint16(11));
     startControl?.();
     startControl = null;
     clearTimeout(slowTimer);
-    // The picture is new from here on (the phone turned, or the sharing started over).
+    // The picture is new from here on (the phone turned, another resolution, or the sharing
+    // started over). The last one stays until it's there.
+    decoder?.close?.();
+    decoder = null;
     waitingForKey = true;
-    if (canvas.classList.contains("idle")) status(`Starting ${name}'s screen…`);
+    if (canvas.classList.contains("idle")) {
+      resizeCanvas(width, height);
+      status(`Starting ${name}'s screen…`);
+    }
   } else if (kind === 2 && bytes.length > 2) {
     onFrame(bytes[1], bytes.subarray(2));
   } else if (kind === 4 && bytes.length > 6) {

@@ -27,7 +27,7 @@ object HelperProtocol {
     // Helper → app.
     /** `[version u32]`, right after connecting. */
     const val HELLO = 1
-    /** `[width u32][height u32]`: the video begins (again after the screen rotates). */
+    /** `[width u32][height u32]`: the video begins (again after the screen rotates or another [START]). */
     const val STARTED = 2
     /** `[flags u8: 1 key frame, 2 codec setup][H.264]`. */
     const val FRAME = 3
@@ -39,7 +39,10 @@ object HelperProtocol {
     const val PROOF = 6
 
     // App → helper.
-    /** `[longest side u32][bits per second u32][frames per second u32]`. */
+    /**
+     * `[longest side u32][bits per second u32][frames per second u32]`. Again while recording:
+     * the video starts over like that (with [STARTED]).
+     */
     const val START = 10
     const val STOP = 11
     /** The link fell behind: send a key frame now. */
@@ -48,6 +51,11 @@ object HelperProtocol {
     const val QUIT = 13
     /** `[random bytes]`: prove you're the real helper (see [KEY_SETTING]). */
     const val PROVE = 14
+    /**
+     * `[bits per second u32]`: the same video goes on with that many. (A helper from 1.1.3,
+     * still running after an update, ignores this.)
+     */
+    const val BIT_RATE = 15
     /** `[x f32][y f32]`, fractions of the screen. */
     const val TAP = 20
     const val LONG_PRESS = 21

@@ -58,6 +58,9 @@ clipboard, media, screens and remote control, all end-to-end encrypted.
   touchpad, and paste (Ctrl+V) what you copied on the PC.
 - **See and control your PC's screen** on the phone, with zoom and rotate.
 - **PC to PC:** see and control your other computer (Linux ↔ Windows).
+- 📐 **In the resolution you pick:** 1080p, 720p, 480p or 360p, from the menu in the window that
+  shows the screen. The other device changes its video at once, and yours remembers the choice,
+  separately for Wi-Fi and the internet. *Automatic* suits the connection.
 - 🔊 **With sound:** you hear what plays on the shared screen (on Android 10 or newer, apps
   that forbid recording stay silent).
 - 🚀 **No "Start recording?" prompt, real touches:** set up once (below) and the phone shares
@@ -111,6 +114,7 @@ clipboard, media, screens and remote control, all end-to-end encrypted.
 | Clipboard both ways | ✅ | ✅ | ✅ |
 | Copy and paste pictures | ✅ | ✅ | ✅ |
 | See and control the other screen | ✅ | ✅ | ✅ |
+| Pick the shared screen's resolution | ✅ | ✅ | ✅ |
 | Sound with the screen | ✅ | ✅ | ✅ (Android 10+) |
 | Control mode (every key and gesture) | ✅ | ✅ | ✅ (a row of keys) |
 | Phone camera as webcam | ✅ (one-time setup) | ⏳ not yet | ✅ (films) |
@@ -131,9 +135,21 @@ Pairly always uses the best link it has, and moves between them without losing a
 | 📶 **Bluetooth** | No shared network, devices close by (paired in Bluetooth settings first). | ⚡ slow, fine for messages |
 | 🌍 **Internet relay** | Anywhere else: mobile data, another Wi-Fi. | ⚡⚡ good |
 
-📺 **Screen sharing works over Wi-Fi and the internet relay**, not Bluetooth (too slow for video).
-Over the internet it sends a lighter picture (720p, about 1.5 Mbit/s, roughly 700 MB an hour of
-mobile data) and mono sound, and it carries on when you switch between Wi-Fi and the relay.
+📺 **Screen sharing works over Wi-Fi and the internet relay**, not Bluetooth (too slow for video),
+and it carries on when you switch between the two. Over the internet the sound is mono, and the
+resolution you pick decides how much data it takes (at most; a still screen of a PC takes less):
+
+| Over the internet | Pictures a second | Data an hour, with sound |
+|---|:---:|:---:|
+| 1080p | 30 | 2 GB |
+| 720p | 30 | 1.3 GB |
+| Automatic (720p, lighter) | 20 | 850 MB |
+| 480p | 20 | 620 MB |
+| 360p | 20 | 360 MB |
+
+On a slow connection the picture gets fewer bits, so it stays close to what happens now instead of
+falling behind, and gets them back when there's room.
+
 📷 **The webcam needs the same Wi-Fi.** Everything else works over all three.
 
 🏃 **Leaving Wi-Fi?** Pairly notices when your network changes and checks the connection at

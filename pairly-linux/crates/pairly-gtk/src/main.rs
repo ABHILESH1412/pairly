@@ -53,7 +53,19 @@ fn main() {
     if let [flag, token_file, ..] = args.as_slice()
         && flag == "--cast"
     {
-        cast::run(token_file, args.iter().any(|a| a == "--internet"));
+        let quality = args
+            .iter()
+            .skip_while(|a| *a != "--quality")
+            .nth(1)
+            .and_then(|q| cast::Quality::parse(q));
+        // What an older pairlyd, still running after an update, says instead.
+        let internet = args.iter().any(|a| a == "--internet");
+        let usual = if internet {
+            cast::Quality::INTERNET
+        } else {
+            cast::Quality::LOCAL
+        };
+        cast::run(token_file, quality.unwrap_or(usual));
         return;
     }
     if let [flag, title, ..] = args.as_slice()

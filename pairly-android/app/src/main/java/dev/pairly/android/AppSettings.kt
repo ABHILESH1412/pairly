@@ -14,6 +14,8 @@ object AppSettings {
     private const val KEY_THEME = "theme"
     private const val KEY_NAME = "device_name"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_RESOLUTION = "screen_resolution"
+    private const val KEY_RESOLUTION_INTERNET = "screen_resolution_internet"
 
     private fun prefs(context: Context) = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
@@ -42,6 +44,17 @@ object AppSettings {
     fun setTheme(context: Context, theme: Theme) {
         _theme.value = theme
         prefs(context).edit { putString(KEY_THEME, theme.name) }
+    }
+
+    /**
+     * The resolution chosen for watching PCs' screens, over the internet or on the same network:
+     * the picture's shorter side in pixels, or null for automatic.
+     */
+    fun screenResolution(context: Context, internet: Boolean): Int? =
+        prefs(context).getInt(if (internet) KEY_RESOLUTION_INTERNET else KEY_RESOLUTION, 0).takeIf { it > 0 }
+
+    fun setScreenResolution(context: Context, internet: Boolean, resolution: Int?) = prefs(context).edit {
+        putInt(if (internet) KEY_RESOLUTION_INTERNET else KEY_RESOLUTION, resolution ?: 0)
     }
 
     /** The name chosen for this phone, or null for the phone's own name. */

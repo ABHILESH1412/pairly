@@ -17,8 +17,9 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Peers(Mutex<HashMap<DeviceId, PluginCtx>>);
 
 impl Peers {
-    pub fn insert(&self, ctx: &PluginCtx) {
-        lock(&self.0).insert(ctx.peer(), ctx.clone());
+    /// Returns the one it replaces.
+    pub fn insert(&self, ctx: &PluginCtx) -> Option<PluginCtx> {
+        lock(&self.0).insert(ctx.peer(), ctx.clone())
     }
 
     pub fn remove(&self, peer: DeviceId) {
@@ -34,9 +35,19 @@ impl Peers {
         lock(&self.0).get(&peer).and_then(PluginCtx::transport)
     }
 
+    /// Tells that link from others (see [`PluginCtx::link_number`]).
+    pub fn link_number(&self, peer: DeviceId) -> Option<u64> {
+        lock(&self.0).get(&peer).map(PluginCtx::link_number)
+    }
+
     /// How many packets of `priority` wait to be written to a connected peer.
     pub fn queued(&self, peer: DeviceId, priority: pairly_core::Priority) -> Option<usize> {
         lock(&self.0).get(&peer).map(|c| c.queued(priority))
+    }
+
+    /// How a connected peer's link copes (see [`PluginCtx::flow`]).
+    pub fn flow(&self, peer: DeviceId, every: Duration) -> Option<pairly_core::Flow> {
+        lock(&self.0).get(&peer).and_then(|c| c.flow(every))
     }
 
     /// Forget the unreliable packets of `priority` still waiting for a peer.

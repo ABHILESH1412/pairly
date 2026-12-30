@@ -1271,6 +1271,7 @@ impl Node {
             .map_err(Into::into)
     }
 
+    /// Ask a PC to show its screen here (or to stop).
     pub fn screen_request(&self, device: String, start: bool) -> Result<(), PairlyError> {
         use pairly_plugins::screen::ScreenAction;
         let action = if start {
@@ -1286,7 +1287,13 @@ impl Node {
         Ok(self.screen.input(parse_id(&device)?, input.try_into()?)?)
     }
 
-    /// Whether `device` watches through the internet relay: share a lighter stream then.
+    /// The user chose another resolution for watching (see `ScreenHandler::viewer_resolution`):
+    /// a PC's screen being watched changes to it.
+    pub fn screen_resolution_changed(&self) {
+        self.screen.resolution_changed();
+    }
+
+    /// Whether `device` is reached through the internet relay.
     pub fn screen_over_internet(&self, device: String) -> Result<bool, PairlyError> {
         Ok(self.screen.over_internet(parse_id(&device)?))
     }
@@ -1304,21 +1311,22 @@ impl Node {
             width,
             height,
             live,
+            resizable: true,
         };
         Ok(self.screen.started(parse_id(&device)?, screen)?)
     }
 
     /// One encoded H.264 access unit for the PC (`key`: a key frame; `config`: SPS/PPS).
-    /// Returns `true` when the encoder should make a key frame now (the link fell behind).
+    /// Returns what the encoder should do now.
     pub fn screen_frame(
         &self,
         device: String,
         data: Vec<u8>,
         key: bool,
         config: bool,
-    ) -> Result<bool, PairlyError> {
+    ) -> Result<phone::ScreenFeedbackData, PairlyError> {
         let frame = pairly_plugins::screen::ScreenFrame { data, key, config };
-        Ok(self.screen.frame(parse_id(&device)?, &frame)?)
+        Ok(self.screen.frame(parse_id(&device)?, &frame)?.into())
     }
 
     /// The camera is filming for a PC (`width` × `height` pixels).

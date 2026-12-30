@@ -9,7 +9,7 @@ use pairly_proto::Envelope;
 use pairly_proto::packets::Identity;
 
 use crate::platform::{PeerInfo, Platform};
-use crate::session::{OutboundPacket, Session};
+use crate::session::{Flow, OutboundPacket, Session};
 use crate::{CoreError, Result};
 
 #[async_trait]
@@ -22,7 +22,12 @@ pub trait Plugin: Send + Sync + 'static {
 
     async fn on_connected(&self, _ctx: &PluginCtx) {}
     async fn on_packet(&self, ctx: &PluginCtx, packet: Envelope);
+    /// The link is gone, often just for a moment: the device may be back on another one.
     async fn on_disconnected(&self, _peer: DeviceId) {}
+    /// The device was unpaired or paused: it won't be back by itself.
+    async fn on_removed(&self, peer: DeviceId) {
+        self.on_disconnected(peer).await;
+    }
 }
 
 /// A plugin's handle on one connected peer.
@@ -39,9 +44,21 @@ impl PluginCtx {
         self.peer
     }
 
+    /// Whether `other` is a link to the same run of the peer's Pairly: it wasn't restarted in
+    /// between, nor were we unpaired or paused there, so it still knows what the two were doing.
+    pub fn same_run(&self, other: &Self) -> bool {
+        self.peer == other.peer && self.identity.session_nonce == other.identity.session_nonce
+    }
+
     /// The link the session is on right now (`None` while reconnecting).
     pub fn transport(&self) -> Option<crate::TransportKind> {
         self.session.transport()
+    }
+
+    /// Tells that link from the ones before and after it: what was queued for one of those and
+    /// isn't resent is lost.
+    pub fn link_number(&self) -> u64 {
+        self.session.generation()
     }
 
     pub fn peer_name(&self) -> &str {
@@ -66,6 +83,12 @@ impl PluginCtx {
     /// How many packets of `priority` are waiting to be written to the peer.
     pub fn queued(&self, priority: crate::Priority) -> usize {
         self.session.queued(priority)
+    }
+
+    /// How the link copes with what's sent over it, checked `every` so often (see
+    /// [`Session::flow`]).
+    pub fn flow(&self, every: std::time::Duration) -> Option<Flow> {
+        self.session.flow(every)
     }
 
     /// Forget the unreliable packets of `priority` still waiting for the peer.

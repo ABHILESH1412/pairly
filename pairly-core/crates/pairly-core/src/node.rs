@@ -216,6 +216,7 @@ impl NodeBuilder {
             events,
             state: Mutex::new(State::default()),
             tasks: Mutex::new(Vec::new()),
+            runtime: tokio::runtime::Handle::current(),
             inbound: Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_HANDSHAKES)),
         });
 
@@ -369,6 +370,9 @@ struct Peer {
 struct State {
     candidates: HashMap<DeviceId, Vec<PeerCandidate>>,
     peers: HashMap<DeviceId, Peer>,
+    /// The session nonce for the devices whose session was dropped in this run (unpaired or
+    /// paused), see [`Inner::drop_session`].
+    nonces: HashMap<DeviceId, u64>,
     connecting: HashSet<DeviceId>,
     /// Devices whose session is being moved to a better link.
     upgrading: HashSet<DeviceId>,
@@ -440,6 +444,8 @@ struct Inner {
     events: broadcast::Sender<NodeEvent>,
     state: Mutex<State>,
     tasks: Mutex<Vec<AbortHandle>>,
+    /// Where they run. Not every call comes from there: an app's own threads call too.
+    runtime: tokio::runtime::Handle,
     /// Inbound connections still in their (unauthenticated) handshake.
     inbound: Arc<tokio::sync::Semaphore>,
 }
@@ -459,7 +465,7 @@ impl Inner {
     }
 
     fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
-        let handle = tokio::spawn(fut).abort_handle();
+        let handle = self.runtime.spawn(fut).abort_handle();
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         tasks.retain(|t| !t.is_finished());
         tasks.push(handle);
@@ -777,8 +783,12 @@ impl Inner {
     // ----- sessions ----------------------------------------------------------------------
 
     async fn exchange_identity(&self, ch: &mut Channel) -> Result<Identity> {
+        let mut local = self.local.clone();
+        if let Some(nonce) = self.lock().nonces.get(&ch.peer_id()) {
+            local.session_nonce = *nonce;
+        }
         let exchange = async {
-            ch.writer.send_body(&self.local).await?;
+            ch.writer.send_body(&local).await?;
             let peer: Identity = ch.reader.recv_body().await?;
             peer.validate()?;
             Ok::<_, CoreError>(peer)
@@ -1061,13 +1071,29 @@ impl Inner {
         self.attach(ch, peer).await
     }
 
+    /// Forget the session with a device that was unpaired or paused. If it's back in this run,
+    /// we start over with it, and it has to hear so, as if we had been restarted: it would take
+    /// our new packets for ones it has seen, and go on with what we ended.
+    fn drop_session(&self, id: DeviceId) -> Option<Peer> {
+        let mut st = self.lock();
+        let peer = st.peers.remove(&id)?;
+        st.nonces.insert(id, rand::random());
+        Some(peer)
+    }
+
     fn unpair(&self, id: DeviceId) -> Result<()> {
         let removed = self.registry.remove(&id)?;
-        let peer = self.lock().peers.remove(&id);
+        let peer = self.drop_session(id);
         let had_peer = peer.is_some();
         if let Some(peer) = peer {
             peer.task.abort();
             peer.session.detach();
+            let plugins = self.plugins.clone();
+            self.spawn(async move {
+                for p in &plugins {
+                    p.on_removed(id).await;
+                }
+            });
         }
         if removed || had_peer {
             self.emit(NodeEvent::Unpaired { id });
@@ -1086,8 +1112,7 @@ impl Inner {
         info!(%id, paused, "device {}", if paused { "paused" } else { "resumed" });
         if paused {
             // Cut the session now; the device's reconnects are refused from here on.
-            let peer = self.lock().peers.remove(&id);
-            if let Some(peer) = peer {
+            if let Some(peer) = self.drop_session(id) {
                 let connected = peer.session.is_connected();
                 peer.task.abort();
                 peer.session.detach();
@@ -1096,9 +1121,9 @@ impl Inner {
                         id,
                         reason: "paused".into(),
                     });
-                    for p in &self.plugins {
-                        p.on_disconnected(id).await;
-                    }
+                }
+                for p in &self.plugins {
+                    p.on_removed(id).await;
                 }
             }
             self.update_transport_peers();

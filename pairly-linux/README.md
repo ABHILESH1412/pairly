@@ -87,7 +87,7 @@ dismiss_on_phone = true     # closing a phone's notification here clears it on t
 from_phone = true           # paired phones may lock, power off or restart this PC
 
 [screen]
-share_with_phones = true    # paired phones and PCs may view and control this screen (same Wi-Fi)
+share_with_phones = true    # paired phones and PCs may view and control this screen
 ```
 
 Replies to phone notifications use the notification server's inline reply field when it has
@@ -106,7 +106,9 @@ config, so pairlyd reads that setting and uses a small reply window instead. Cha
   a notification.
 - **Screens:** **Phone Screen** shows the phone's screen in a window to control with clicks and
   drags; **PC Screen** (on another PC's page, Linux or Windows) shows that PC's, controlled with
-  your mouse and keyboard, shortcuts included. Same Wi-Fi only; the shared PC shows a notification.
+  your mouse and keyboard, shortcuts included. The shared PC shows a notification. The menu in the
+  window's title bar picks the resolution (1080p to 360p, or automatic), kept separately for Wi-Fi
+  and the internet relay.
 - **Touchpad, keyboard, presenter:** driven from the phone. They need a compositor with the
   wlroots virtual pointer and keyboard protocols (Hyprland, Sway, river).
 

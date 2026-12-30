@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use pairly_plugins::screen::Quality;
 use windows::Win32::Foundation::{
     ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
@@ -35,8 +36,8 @@ use super::win::{
     Owned, follow_input_desktop, input_desktop_moved, pipe_name, session_locked, wide,
 };
 use super::{FRAME, INPUT, MAKE_KEY, MAX_REQUEST, STARTED, STOP, WAIT, WANT_SCREEN};
-use super::{receive, tell, welcome};
-use crate::platform::capture::{self, Event, Size};
+use super::{rate_in, receive, tell, welcome};
+use crate::platform::capture::{self, Event, Size, Wanted};
 use crate::platform::input::{Cmd, Player};
 
 pub const ARGUMENT: &str = "--lock-helper";
@@ -158,29 +159,30 @@ fn serve(session: u32) -> windows::core::Result<()> {
 }
 
 fn answer(mut pipe: File) -> Result<()> {
-    let (want, internet) = welcome(&mut pipe)?;
+    let (want, quality) = welcome(&mut pipe)?;
     if want == WANT_SCREEN {
-        screen(Arc::new(pipe), internet)
+        screen(Arc::new(pipe), quality)
     } else {
         input(pipe)
     }
 }
 
 /// Send pictures of whatever desktop is on screen until the app says stop or goes away.
-fn screen(pipe: Arc<File>, internet: bool) -> Result<()> {
+fn screen(pipe: Arc<File>, quality: Quality) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
+    let wanted = Arc::new(Wanted::new(quality));
     let mut size = Size::default();
     let mut failures = 0;
     // The screen may have switched itself off after locking.
     wake();
     while !stop.load(Ordering::SeqCst) {
-        let (to, flag) = (pipe.clone(), stop.clone());
+        let (to, flag, wanted) = (pipe.clone(), stop.clone(), wanted.clone());
         let mut told = size;
         // A new thread for each desktop: one that has recorded can't always change desktops.
         let recording = std::thread::spawn(move || {
             follow_input_desktop()?;
             let on_event: capture::OnEvent = Box::new({
-                let flag = flag.clone();
+                let (flag, wanted) = (flag.clone(), wanted.clone());
                 move |event| {
                     let mut pipe = &*to;
                     let started = matches!(event, Event::Started { .. });
@@ -203,13 +205,15 @@ fn screen(pipe: Arc<File>, internet: bool) -> Result<()> {
                     }
                     // Recording starts unless told to stop; a frame asks for a key frame.
                     if started {
-                        answer != STOP
-                    } else {
-                        answer == MAKE_KEY
+                        return answer != STOP;
                     }
+                    if let Some(kbit) = rate_in(answer) {
+                        wanted.set_bitrate(kbit);
+                    }
+                    answer == MAKE_KEY
                 }
             });
-            capture::record_desktop(&flag, &on_event, internet, &mut told)?;
+            capture::record_desktop(&flag, &on_event, &wanted, &mut told)?;
             anyhow::Ok(told)
         });
         match recording.join() {

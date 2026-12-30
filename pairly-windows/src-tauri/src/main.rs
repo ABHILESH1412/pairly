@@ -389,6 +389,16 @@ async fn screen_watch(
     backend.screens.watch(peer, channel).map_err(text)
 }
 
+/// Another resolution was picked in a viewer (none: automatic).
+#[tauri::command]
+fn screen_resolution(backend: Backends<'_>, id: String, resolution: Option<u16>) -> Answer {
+    let peer = backend::parse(&id).map_err(text)?;
+    backend
+        .screens
+        .choose_resolution(peer, resolution)
+        .map_err(text)
+}
+
 /// Control mode in a viewer: Windows' own shortcuts (the Windows key, Alt+Tab…) go to that
 /// PC while the viewer is in front.
 #[tauri::command]
@@ -632,6 +642,7 @@ fn main() {
             set_app_muted,
             screen_open,
             screen_watch,
+            screen_resolution,
             screen_input,
             screen_control,
             stop_cast,

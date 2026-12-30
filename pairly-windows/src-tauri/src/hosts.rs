@@ -14,7 +14,7 @@ use pairly_plugins::input::{InputHost, KeyInput, LaserPointer, PointerButton, Po
 use pairly_plugins::media::{MediaAction, MediaHost, PlayerState};
 use pairly_plugins::notification::{Notification, NotificationHost};
 use pairly_plugins::power::{PowerAction, PowerHost};
-use pairly_plugins::screen::{ScreenAudio, ScreenFrame, ScreenHost, ScreenInput};
+use pairly_plugins::screen::{Quality, ScreenAudio, ScreenFrame, ScreenHost, ScreenInput};
 use pairly_plugins::share::{ShareHost, Transfer, TransferState};
 use pairly_plugins::sms::{Message, SmsHost};
 use pairly_plugins::telephony::{CallEvent, TelephonyHost};
@@ -482,12 +482,12 @@ impl TelephonyHost for Host {
 
 impl ScreenHost for Host {
     // This PC's screen, for a phone or another PC.
-    fn start_sharing(&self, from: &PeerInfo) -> std::result::Result<(), String> {
+    fn start_sharing(&self, from: &PeerInfo, quality: Quality) -> std::result::Result<(), String> {
         let b = self.0.upgrade().ok_or("Pairly is stopping")?;
         if !b.settings().share_screen {
             return Err("this PC doesn't share its screen (see Pairly's settings)".into());
         }
-        b.screens.start_cast(from)
+        b.screens.start_cast(from, quality)
     }
 
     fn stop_sharing(&self, from: &PeerInfo) {
@@ -499,6 +499,12 @@ impl ScreenHost for Host {
     }
 
     // A phone's (or another PC's) screen, on this PC.
+    fn resolution(&self, internet: bool) -> Option<u16> {
+        self.0
+            .upgrade()
+            .and_then(|b| crate::screen::resolution(&b.settings(), internet))
+    }
+
     fn started(&self, from: &PeerInfo, screen: pairly_plugins::screen::ScreenStarted) {
         self.with(|b| b.screens.viewer_started(from.id, screen));
     }
@@ -517,7 +523,7 @@ impl ScreenHost for Host {
 
     fn disconnected(&self, peer: DeviceId) {
         self.with(|b| {
-            b.screens.viewer_stopped(peer, "the phone disconnected");
+            b.screens.viewer_stopped(peer, "the device disconnected");
             b.screens.stop_cast(peer, None);
         });
     }

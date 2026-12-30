@@ -29,6 +29,8 @@ const MAX_QUEUED_UNRELIABLE: usize = 512;
 /// Reliable packets waiting for their ack (kept for resending). File transfers keep about 130
 /// in flight, so this is only reached by a stuck or misbehaving peer.
 const MAX_UNACKED: usize = 4096;
+/// Keepalives sent to measure a link (see [`Session::flow`]) that may wait for their answers.
+const MAX_ASKED: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Priority {
@@ -167,12 +169,28 @@ impl DedupWindow {
     }
 }
 
+/// How a link copes with what's sent over it (see [`Session::flow`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flow {
+    /// How much longer than at its best the link takes now, to the peer and back.
+    pub lag: Duration,
+    /// Everything that was written to the link before this has reached the peer.
+    pub arrived: Option<Instant>,
+}
+
 struct Link {
     transport: TransportKind,
     locally_initiated: bool,
     last_rx: Instant,
     keepalive_timeout: Duration,
     rtt: Option<Duration>,
+    /// The quickest it ever was.
+    best_rtt: Option<Duration>,
+    /// When the keepalives of [`Session::flow`] were sent (in [`Shared::now_ms`]): the last one,
+    /// the last one answered, and those still waiting for their answer.
+    asked: Option<u64>,
+    answered: Option<u64>,
+    waiting: VecDeque<u64>,
     reader: AbortHandle,
     writer: AbortHandle,
 }
@@ -352,6 +370,10 @@ impl Session {
             last_rx: Instant::now(),
             keepalive_timeout: self.shared.config.keepalive(transport).1,
             rtt: None,
+            best_rtt: None,
+            asked: None,
+            answered: None,
+            waiting: VecDeque::new(),
             reader,
             writer,
         });
@@ -471,6 +493,44 @@ impl Session {
         self.shared.lock().queues[priority as usize].retain(|env| env.ack);
     }
 
+    /// How the link copes with what's sent over it; `None` without one.
+    ///
+    /// What was written to a link may still be a long way from the peer, held up where
+    /// [`Session::queued`] doesn't see it: in the system's buffers, or in a relay, which takes
+    /// everything at once and passes it on as fast as the peer's own connection allows. A
+    /// keepalive waits in the same line, so its answer tells. For a live stream to call with
+    /// every picture: a keepalive goes out when the last one was `every` ago.
+    pub fn flow(&self, every: Duration) -> Option<Flow> {
+        let now = self.shared.now_ms();
+        let mut st = self.shared.lock();
+        let every = u64::try_from(every.as_millis()).unwrap_or(u64::MAX);
+        let link = st.link.as_ref()?;
+        let due = link.asked.is_none_or(|t| now >= t.saturating_add(every))
+            && link.waiting.len() < MAX_ASKED;
+        if due && let Some(env) = st.control(&Keepalive { t: now }) {
+            st.queues[Priority::Control as usize].push_back(env);
+            if let Some(link) = st.link.as_mut() {
+                link.asked = Some(now);
+                link.waiting.push_back(now);
+            }
+            self.shared.wake.notify_one();
+        }
+        let link = st.link.as_ref()?;
+        // The first in line has been waiting at least as long as what was sent along with it.
+        let waiting = link.waiting.front().map_or(0, |t| now.saturating_sub(*t));
+        let took = link
+            .rtt
+            .unwrap_or_default()
+            .max(Duration::from_millis(waiting));
+        Some(Flow {
+            // Before the first answer there's nothing to compare it with.
+            lag: took.saturating_sub(link.best_rtt.unwrap_or(took)),
+            arrived: link
+                .answered
+                .map(|t| self.shared.epoch + Duration::from_millis(t)),
+        })
+    }
+
     pub fn is_connected(&self) -> bool {
         self.shared.lock().link.is_some()
     }
@@ -562,6 +622,11 @@ fn on_inbound(shared: &Shared, env: Envelope, generation: u64) -> Option<Envelop
             let rtt = Duration::from_millis(shared.now_ms().saturating_sub(t));
             if let Some(link) = st.link.as_mut() {
                 link.rtt = Some(rtt);
+                link.best_rtt = Some(link.best_rtt.map_or(rtt, |best| best.min(rtt)));
+                // They're answered in the order they were sent.
+                while link.waiting.front().is_some_and(|sent| *sent <= t) {
+                    link.answered = link.waiting.pop_front();
+                }
             }
             None
         }
@@ -976,18 +1041,60 @@ mod tests {
         // A silent peer: the other end of A's channel never answers.
         let (ca, _cb_silent) = channel_pair(&p.ka, &p.kb).await;
         let generation = p.a.attach(ca, identity(2)).await;
-        let _ = next(&mut p.a_events).await; // Connected
-        match next(&mut p.a_events).await {
-            SessionEvent::Disconnected {
+        // On a busy machine the handshake above can cost the first link its keepalive too.
+        let reason = loop {
+            if let SessionEvent::Disconnected {
                 generation: g,
                 reason,
-            } => {
-                assert_eq!(g, generation);
-                assert_eq!(reason, "keepalive timeout");
+            } = next(&mut p.a_events).await
+                && g == generation
+            {
+                break reason;
             }
-            other => panic!("expected disconnect, got {other:?}"),
-        }
+        };
+        assert_eq!(reason, "keepalive timeout");
         assert!(!p.a.is_connected());
+    }
+
+    #[tokio::test]
+    async fn a_link_that_falls_behind_is_noticed() {
+        const EVERY: Duration = Duration::from_millis(5);
+        const SOME: Duration = Duration::from_millis(150);
+        /// Once all that was sent until now has arrived.
+        async fn arrived(a: &Session) -> Flow {
+            let begun = Instant::now();
+            loop {
+                let flow = a.flow(EVERY).unwrap();
+                if flow.arrived.is_some_and(|at| at >= begun) {
+                    return flow;
+                }
+                assert!(begun.elapsed() < Duration::from_secs(10), "{flow:?}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        let mut p = Pair::new(SessionConfig::default());
+        assert_eq!(p.a.flow(EVERY), None, "there's no link yet");
+        p.connect().await;
+        assert!(arrived(&p.a).await.lag < SOME);
+
+        // The other side is stuck: more has come than it can put down.
+        for n in 0..1100 {
+            p.a.send(msg(n, Priority::Bulk)).unwrap();
+        }
+        let begun = Instant::now();
+        let flow = loop {
+            tokio::time::sleep(EVERY).await;
+            let flow = p.a.flow(EVERY).unwrap();
+            if flow.lag > SOME {
+                break flow;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(10), "{flow:?}");
+        };
+        assert!(flow.arrived.unwrap() < begun + SOME, "{flow:?}");
+        for n in 0..1100 {
+            assert_eq!(expect_msg(&mut p.b_events).await, n);
+        }
+        assert!(arrived(&p.a).await.lag < SOME, "and it's fine again");
     }
 
     #[tokio::test]

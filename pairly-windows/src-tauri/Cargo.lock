@@ -3618,6 +3618,7 @@ dependencies = [
  "enigo",
  "image",
  "openh264",
+ "openh264-sys2",
  "pairly-core",
  "pairly-crypto",
  "pairly-plugins",

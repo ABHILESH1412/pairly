@@ -40,6 +40,10 @@ pub struct Settings {
     pub power_from_phone: bool,
     /// Paired phones may view and control this screen (same network).
     pub share_screen: bool,
+    /// The resolution other devices' screens are shown in here, on a local network and over the
+    /// internet (one of [`pairly_plugins::screen::RESOLUTIONS`]; None: automatic).
+    pub screen_resolution: Option<u16>,
+    pub screen_resolution_internet: Option<u16>,
     /// Don't go to sleep by itself while plugged in, so that devices can reach this PC.
     pub stay_awake: bool,
     /// Open links sent from the phone straight away (else: a notification to open them).
@@ -71,6 +75,8 @@ impl Default for Settings {
             pause_media_for_calls: true,
             power_from_phone: true,
             share_screen: true,
+            screen_resolution: None,
+            screen_resolution_internet: None,
             stay_awake: false,
             open_links: true,
             share_files: false,

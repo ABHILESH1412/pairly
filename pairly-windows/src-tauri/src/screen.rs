@@ -2,11 +2,13 @@
 //!
 //! **A phone's screen on this PC:** a window of its own (`screen.html`) asks the phone to share,
 //! receives the phone's H.264 video over a channel (messages `[kind u8][payload]`: 1 started
-//! `[width u32 BE][height u32 BE][live u8]`, 2 frame `[flags u8][access unit]` with flag 1 key frame and
+//! `[width u32 BE][height u32 BE][live u8][resizable u8][resolution u16 BE]` (the last: the one
+//! picked here, 0 for automatic), 2 frame `[flags u8][access unit]` with flag 1 key frame and
 //! 2 codec setup, 3 stopped `[reason]`) and decodes it in the page (WebCodecs, on the GPU).
 //! What you do in the window goes back to the phone: touches and scrolling as they happen if it
 //! takes them (live), else as finished taps and swipes; keys, shortcuts and text. Closing the
-//! window stops the phone's sharing.
+//! window stops the phone's sharing. The resolution is picked in the window, and remembered:
+//! one for local networks, one for the internet.
 //!
 //! **Another PC's screen** works the same way, but what you do goes over as the mouse (moves,
 //! buttons, wheel) and keyboard (keys with their modifiers, so shortcuts work).
@@ -31,7 +33,8 @@ use pairly_plugins::input::{
     SpecialKey,
 };
 use pairly_plugins::screen::{
-    ScreenAction, ScreenAudio, ScreenFrame, ScreenInput, ScreenKey, ScreenStarted, TouchAction,
+    Quality, RESOLUTIONS, ScreenAction, ScreenAudio, ScreenFrame, ScreenInput, ScreenKey,
+    ScreenStarted, TouchAction,
 };
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -39,6 +42,7 @@ use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use crate::backend::{Backend, lock};
 use crate::platform::capture::{self, Recording};
 use crate::platform::toast;
+use crate::settings::Settings;
 
 const STARTED: u8 = 1;
 const FRAME: u8 = 2;
@@ -53,8 +57,6 @@ struct Cast {
     recording: Recording,
     /// What this PC plays, along with the picture (stops when dropped).
     _sound: Option<crate::platform::loopback::Loopback>,
-    /// Where the shared monitor is on the desktop: (x, y, width, height) in pixels.
-    monitor: (i32, i32, u32, u32),
     /// A viewing PC's mouse buttons held down here (let go when the sharing ends).
     held: Vec<MouseButton>,
 }
@@ -92,6 +94,16 @@ fn gesture_keys(direction: pairly_plugins::screen::SwipeDirection) -> KeyInput {
         key,
         modifiers,
     }
+}
+
+/// The resolution chosen for screens watched over the internet, or on a local network.
+pub fn resolution(settings: &Settings, internet: bool) -> Option<u16> {
+    let chosen = if internet {
+        settings.screen_resolution_internet
+    } else {
+        settings.screen_resolution
+    };
+    chosen.filter(|r| RESOLUTIONS.contains(r))
 }
 
 pub fn label(peer: DeviceId) -> String {
@@ -239,10 +251,39 @@ impl Screens {
         Ok(plugin.input(peer, input)?)
     }
 
+    /// The resolution was picked in `peer`'s viewer: remembered for links like this one, and
+    /// the screens being watched change to it.
+    pub fn choose_resolution(&self, peer: DeviceId, resolution: Option<u16>) -> anyhow::Result<()> {
+        let (backend, plugin) = self
+            .backend
+            .upgrade()
+            .zip(self.plugin())
+            .ok_or_else(|| anyhow::anyhow!("Pairly is off"))?;
+        let internet = plugin.over_internet(peer);
+        tracing::info!(device = %peer, resolution, internet, "another screen resolution");
+        backend.change_settings(|s| {
+            if internet {
+                s.screen_resolution_internet = resolution;
+            } else {
+                s.screen_resolution = resolution;
+            }
+        });
+        plugin.resolution_changed();
+        Ok(())
+    }
+
     pub fn viewer_started(&self, peer: DeviceId, screen: ScreenStarted) {
+        let internet = self.plugin().is_some_and(|p| p.over_internet(peer));
+        let chosen = self
+            .backend
+            .upgrade()
+            .filter(|_| screen.resizable)
+            .and_then(|b| resolution(&b.settings(), internet))
+            .unwrap_or(0);
         let mut payload = screen.width.to_be_bytes().to_vec();
         payload.extend_from_slice(&screen.height.to_be_bytes());
-        payload.push(u8::from(screen.live));
+        payload.extend_from_slice(&[u8::from(screen.live), u8::from(screen.resizable)]);
+        payload.extend_from_slice(&chosen.to_be_bytes());
         self.to_viewer(peer, message(STARTED, &payload));
     }
 
@@ -285,8 +326,11 @@ impl Screens {
 
     // ----- this PC's screen on a phone -----------------------------------------------------
 
-    pub fn start_cast(&self, from: &PeerInfo) -> Result<(), String> {
-        if lock(&self.casts).contains_key(&from.id) {
+    /// A device asks to see this screen: start recording, or change the recording it watches.
+    pub fn start_cast(&self, from: &PeerInfo, quality: Quality) -> Result<(), String> {
+        if let Some(cast) = lock(&self.casts).get(&from.id) {
+            tracing::info!(device = %from.id, ?quality, "changing the shared screen's video");
+            cast.recording.change(quality);
             return Ok(());
         }
         if crate::locked::locked() && crate::locked::access() != "on" {
@@ -295,10 +339,10 @@ impl Screens {
         let weak = self.backend.clone();
         let peer = from.clone();
         let on_stop = Arc::new(AtomicBool::new(false));
-        let internet = self.plugin().is_some_and(|p| p.over_internet(from.id));
-        tracing::info!(device = %from.id, internet, "sharing this PC's screen");
+        tracing::info!(device = %from.id, ?quality, "sharing this PC's screen");
+        let wanted = Arc::new(capture::Wanted::new(quality));
         let recording = capture::start(
-            internet,
+            wanted.clone(),
             Box::new({
                 let weak = weak.clone();
                 let peer = peer.clone();
@@ -315,6 +359,7 @@ impl Screens {
                                 width,
                                 height,
                                 live: false,
+                                resizable: true,
                             };
                             if let Err(e) = plugin.started(peer.id, screen) {
                                 tracing::warn!(error = %e, "can't start sharing the screen");
@@ -322,14 +367,17 @@ impl Screens {
                             }
                             true
                         }
-                        // True asks the recorder for a key frame (the link fell behind).
                         capture::Event::Frame { data, key } => {
                             let frame = ScreenFrame {
                                 data,
                                 key,
                                 config: false,
                             };
-                            plugin.frame(peer.id, &frame).unwrap_or(false)
+                            let feedback = plugin.frame(peer.id, &frame).unwrap_or_default();
+                            if let Some(kbit) = feedback.kbit {
+                                wanted.set_bitrate(kbit);
+                            }
+                            feedback.key_frame
                         }
                         capture::Event::Stopped(reason) => {
                             if !on_stop.swap(true, Ordering::SeqCst) {
@@ -342,7 +390,6 @@ impl Screens {
             }),
         )
         .map_err(|e| format!("can't record the screen: {e}"))?;
-        let monitor = recording.monitor();
         let sound = crate::platform::loopback::start(Box::new({
             let (weak, id) = (weak.clone(), from.id);
             move |rate, channels, data| {
@@ -363,7 +410,6 @@ impl Screens {
             Cast {
                 recording,
                 _sound: sound,
-                monitor,
                 held: Vec::new(),
             },
         );
@@ -425,7 +471,11 @@ impl Screens {
         let Some(b) = self.backend.upgrade() else {
             return;
         };
-        let Some(monitor) = lock(&self.casts).get(&from.id).map(|c| c.monitor) else {
+        // Where the shared monitor is on the desktop: (x, y, width, height) in pixels.
+        let monitor = lock(&self.casts)
+            .get(&from.id)
+            .map(|c| c.recording.monitor());
+        let Some(monitor) = monitor else {
             return;
         };
         let pc = &b.input;

@@ -66,7 +66,8 @@ pub struct Identity {
     pub name: String,
     pub device_type: DeviceType,
     pub app_version: String,
-    /// Random per process run. A change tells the peer we restarted, so it resets its dedup state.
+    /// Random per process run, and once more when we forgot the peer's session (we unpaired or
+    /// paused it). A change tells the peer that we start over, so it resets its dedup state.
     pub session_nonce: u64,
     /// Packet types we can handle.
     pub incoming: Vec<String>,

@@ -19,11 +19,13 @@ The same as the Linux app:
 - Contacts and calls: call or text a contact; answer (also on speaker), reject or hang up a call
   from its notification or the window; this PC's music pauses while the phone rings
 - Browse the phone's files: download, upload (or drop files on the window), rename, delete
-- The phone's screen in a window, to watch and control it (same Wi-Fi)
+- The phone's screen in a window, to watch and control it
 - Another PC's screen (Linux or Windows) in a window, controlled with your mouse and keyboard,
-  shortcuts included (same Wi-Fi)
-- This PC's screen on the phone or another PC, to watch and control it (same Wi-Fi; a
-  notification shows while it lasts, with a button to stop it)
+  shortcuts included
+- This PC's screen on the phone or another PC, to watch and control it (a notification shows
+  while it lasts, with a button to stop it)
+- Screens over Wi-Fi or your own relay, in the resolution picked in the window that shows them
+  (1080p to 360p, or automatic)
 - This PC while it's locked (Settings; off by default): the lock screen is shown, and unlocked
   with the PIN or password. It takes a small Windows service, installed with an administrator's
   approval: see `src-tauri/src/locked/mod.rs`

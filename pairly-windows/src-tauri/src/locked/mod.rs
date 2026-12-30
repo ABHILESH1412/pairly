@@ -15,8 +15,8 @@
 //!
 //! Unlocking takes the PIN or password, as at the PC itself; Pairly doesn't keep it.
 //!
-//! On the pipe, messages are `[kind u8][length u32 BE][payload]`. The app says hello
-//! (`[protocol][want][internet]`) and the helper answers with its protocol. For the screen, the
+//! On the pipe, messages are `[kind u8][length u32 BE][payload]`. The app says hello (see
+//! [`greet`]) and the helper answers with its protocol. For the screen, the
 //! helper then sends [`STARTED`], [`FRAME`]s and [`WAIT`]s, and the app answers each with one
 //! byte (go on, make a key frame, or stop): only one side ever talks at a time, as a plain pipe
 //! needs. For input, the app sends [`INPUT`]s and the helper says nothing.
@@ -34,6 +34,8 @@ mod service;
 mod win;
 
 use std::io::{Error, ErrorKind, Read, Result, Write};
+
+use pairly_plugins::screen::Quality;
 
 #[cfg(windows)]
 pub use client::{Keys, record};
@@ -58,6 +60,11 @@ const WANT_INPUT: u8 = 2;
 const GO_ON: u8 = 0;
 const MAKE_KEY: u8 = 1;
 const STOP: u8 = 2;
+/// Answers to a frame above this set the bitrate, in steps of [`RATE_STEP`]. (To a helper from
+/// Pairly 1.1.3 they mean "go on".)
+const RATE: u8 = 15;
+/// In kbit/s.
+const RATE_STEP: u32 = 25;
 
 /// The biggest message taken by the app (a frame) and by the helper (a pasted text).
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -89,9 +96,18 @@ fn receive(r: &mut impl Read, max: usize) -> Result<(u8, Vec<u8>)> {
     Ok((head[0], payload))
 }
 
-/// The app's side of the greeting.
-fn greet(pipe: &mut (impl Read + Write), want: u8, internet: bool) -> Result<()> {
-    send(pipe, HELLO, &[PROTOCOL, want, u8::from(internet)])?;
+/// The app's side of the greeting: `[protocol][want][light]`, and for the screen the wanted
+/// [`Quality`] as JSON.
+///
+/// The helper isn't replaced along with the app. One from Pairly 1.1.3 or older reads no
+/// further than `light`: 720p at 1.5 Mbit/s with it, 1080p at 6 without.
+fn greet(pipe: &mut (impl Read + Write), want: u8, quality: Option<&Quality>) -> Result<()> {
+    let light = quality.is_some_and(|q| q.kbit < 6000);
+    let mut hello = vec![PROTOCOL, want, u8::from(light)];
+    if let Some(quality) = quality {
+        serde_json::to_writer(&mut hello, quality)?;
+    }
+    send(pipe, HELLO, &hello)?;
     match receive(pipe, MAX_REQUEST)? {
         (HELLO, answer) if answer.first() == Some(&PROTOCOL) => Ok(()),
         _ => Err(Error::other(
@@ -100,18 +116,40 @@ fn greet(pipe: &mut (impl Read + Write), want: u8, internet: bool) -> Result<()>
     }
 }
 
-/// The helper's side: what the app wants, and whether its viewer is on the internet relay.
-fn welcome(pipe: &mut (impl Read + Write)) -> Result<(u8, bool)> {
+/// The helper's side: what the app wants, and how good a picture of the screen.
+fn welcome(pipe: &mut (impl Read + Write)) -> Result<(u8, Quality)> {
     let (kind, hello) = receive(pipe, MAX_REQUEST)?;
     if kind != HELLO {
         return Err(ErrorKind::InvalidData.into());
     }
     // Answered whatever the app's version, so that it can tell the user.
     send(pipe, HELLO, &[PROTOCOL])?;
-    match hello[..] {
-        [PROTOCOL, want @ (WANT_SCREEN | WANT_INPUT), internet, ..] => Ok((want, internet != 0)),
+    match &hello[..] {
+        [
+            PROTOCOL,
+            want @ (WANT_SCREEN | WANT_INPUT),
+            light,
+            quality @ ..,
+        ] => {
+            let quality = serde_json::from_slice(quality)
+                .map(Quality::checked)
+                // The app is an older one than this.
+                .unwrap_or_else(|_| Quality::new(None, 1080, *light != 0));
+            Ok((*want, quality))
+        }
         _ => Err(ErrorKind::InvalidData.into()),
     }
+}
+
+/// The answer that sets this bitrate.
+fn rate_answer(kbit: u32) -> u8 {
+    let steps = (kbit / RATE_STEP).max(1);
+    RATE.saturating_add(u8::try_from(steps).unwrap_or(u8::MAX))
+}
+
+/// The bitrate an answer sets, if any.
+fn rate_in(answer: u8) -> Option<u32> {
+    (answer > RATE).then(|| u32::from(answer - RATE) * RATE_STEP)
 }
 
 /// Send one message of the screen and read the app's answer.
@@ -143,7 +181,7 @@ mod elsewhere {
     //! Only Windows has this; the rest keeps the app building on other systems.
     use std::sync::atomic::AtomicBool;
 
-    use crate::platform::capture::{End, OnEvent, Size};
+    use crate::platform::capture::{End, OnEvent, Size, Wanted};
     use crate::platform::input::Cmd;
 
     pub fn locked() -> bool {
@@ -162,7 +200,7 @@ mod elsewhere {
         Err("this is built for Windows".into())
     }
 
-    pub fn record(_: &AtomicBool, _: &OnEvent, _: bool, _: &mut Size) -> anyhow::Result<End> {
+    pub fn record(_: &AtomicBool, _: &OnEvent, _: &Wanted, _: &mut Size) -> anyhow::Result<End> {
         anyhow::bail!("this is built for Windows")
     }
 
@@ -220,16 +258,62 @@ mod tests {
     #[test]
     fn both_sides_greet_each_other() {
         let mut app = Pipe::holding(message(HELLO, &[PROTOCOL]));
-        greet(&mut app, WANT_SCREEN, true).unwrap();
+        let quality = Quality::new(Some(480), 1080, true);
+        greet(&mut app, WANT_SCREEN, Some(&quality)).unwrap();
         let mut helper = Pipe::holding(app.written);
-        assert_eq!(welcome(&mut helper).unwrap(), (WANT_SCREEN, true));
+        assert_eq!(welcome(&mut helper).unwrap(), (WANT_SCREEN, quality));
         assert_eq!(helper.written, message(HELLO, &[PROTOCOL]));
+
+        let mut app = Pipe::holding(message(HELLO, &[PROTOCOL]));
+        greet(&mut app, WANT_INPUT, None).unwrap();
+        assert_eq!(
+            welcome(&mut Pipe::holding(app.written)).unwrap().0,
+            WANT_INPUT
+        );
+    }
+
+    #[test]
+    fn helpers_and_apps_of_1_1_3_still_get_along() {
+        // What such a helper reads: the first three bytes.
+        let hello = |quality| {
+            let mut app = Pipe::holding(message(HELLO, &[PROTOCOL]));
+            greet(&mut app, WANT_SCREEN, Some(&quality)).unwrap();
+            app.written[5..8].to_vec()
+        };
+        let sharpest = Quality::new(Some(1080), 1080, false);
+        assert_eq!(hello(sharpest), [PROTOCOL, WANT_SCREEN, 0]);
+        let internet = Quality::new(Some(1080), 1080, true);
+        assert_eq!(hello(internet), [PROTOCOL, WANT_SCREEN, 1]);
+        // What such an app sends.
+        for (light, short_side) in [(0, 1080), (1, 720)] {
+            let hello = message(HELLO, &[PROTOCOL, WANT_SCREEN, light]);
+            let (want, quality) = welcome(&mut Pipe::holding(hello)).unwrap();
+            assert_eq!((want, quality.short_side), (WANT_SCREEN, short_side));
+        }
+        // Numbers no recording could work with.
+        let mut hello = vec![PROTOCOL, WANT_SCREEN, 0];
+        hello.extend(br#"{"long_side":0,"short_side":4000000000,"fps":0,"kbit":0}"#);
+        let (_, quality) = welcome(&mut Pipe::holding(message(HELLO, &hello))).unwrap();
+        assert_eq!(quality, quality.checked());
+    }
+
+    #[test]
+    fn an_answer_can_set_the_bitrate() {
+        for kbit in [25, 600, 1025, 4000, 6000] {
+            assert_eq!(rate_in(rate_answer(kbit)), Some(kbit));
+        }
+        assert_eq!(rate_in(rate_answer(0)), Some(25));
+        assert_eq!(rate_in(rate_answer(619)), Some(600));
+        assert_eq!(rate_in(rate_answer(50_000)), Some(6000));
+        for other in [GO_ON, MAKE_KEY, STOP] {
+            assert_eq!(rate_in(other), None);
+        }
     }
 
     #[test]
     fn another_version_is_refused_on_both_sides_and_said() {
         let mut app = Pipe::holding(message(HELLO, &[PROTOCOL + 1]));
-        let error = greet(&mut app, WANT_INPUT, false).unwrap_err();
+        let error = greet(&mut app, WANT_INPUT, None).unwrap_err();
         assert!(error.to_string().contains("another version"));
         // The helper still answers an app of another version, then hangs up.
         let mut helper = Pipe::holding(message(HELLO, &[PROTOCOL + 1, WANT_INPUT, 0]));
@@ -262,7 +346,8 @@ mod tests {
 
     /// On a real Windows, as an administrator: installs the service, locks this session, watches
     /// the lock screen, types this user's password (`PAIRLY_TEST_PASSWORD`) and expects the PC
-    /// to unlock and the video to go on. `PAIRLY_TEST_EXE` is the built app.
+    /// to unlock and the video to go on, changing its resolution before and after locking.
+    /// `PAIRLY_TEST_EXE` is the built app.
     #[cfg(windows)]
     #[test]
     #[ignore = "locks this PC"]
@@ -296,16 +381,29 @@ mod tests {
         let frames = Arc::new(AtomicUsize::new(0));
         let video = Arc::new(Mutex::new(Vec::new()));
         let ended = Arc::new(Mutex::new(None));
-        let recording = capture::start(false, {
+        // The sizes told, and whether each was followed by a key frame.
+        let sizes = Arc::new(Mutex::new(Vec::<((u32, u32), Option<bool>)>::new()));
+        let quality = |resolution| Quality::new(resolution, 1080, false);
+        let wanted = Arc::new(capture::Wanted::new(quality(None)));
+        let recording = capture::start(wanted.clone(), {
             let (frames, video, ended) = (frames.clone(), video.clone(), ended.clone());
+            let sizes = sizes.clone();
             Box::new(move |event| {
                 match event {
                     capture::Event::Started { width, height } => {
                         println!("video {width}x{height}");
+                        sizes.lock().unwrap().push(((width, height), None));
                         return true;
                     }
-                    capture::Event::Frame { data, .. } => {
+                    capture::Event::Frame { data, key } => {
                         frames.fetch_add(1, Ordering::SeqCst);
+                        sizes
+                            .lock()
+                            .unwrap()
+                            .last_mut()
+                            .unwrap()
+                            .1
+                            .get_or_insert(key);
                         video.lock().unwrap().extend(data);
                     }
                     capture::Event::Stopped(why) => *ended.lock().unwrap() = Some(why),
@@ -322,10 +420,28 @@ mod tests {
                 frames.load(Ordering::SeqCst) >= from + n
             }
         };
+        let (_, _, width, height) = recording.monitor();
+        let change = |resolution| {
+            let told = sizes.lock().unwrap().len();
+            recording.change(quality(Some(resolution)));
+            let size = quality(Some(resolution)).fit(width, height);
+            let sizes = sizes.clone();
+            move || {
+                let sizes = sizes.lock().unwrap();
+                sizes.len() > told && sizes.last() == Some(&(size, Some(true)))
+            }
+        };
         wait("pictures of the desktop", 15, more(3));
+        wait("the desktop in 480p", 5, change(480));
+        wait("the desktop in 1080p", 5, change(1080));
         crate::platform::power(pairly_plugins::power::PowerAction::Lock).unwrap();
         wait("lock", 20, locked);
         wait("pictures of the lock screen", 20, more(5));
+        wait("the lock screen in 360p", 10, change(360));
+        wait("the lock screen in 720p", 10, change(720));
+        // The helper makes the same video with fewer bits.
+        wanted.set_bitrate(500);
+        wait("the lock screen at 500 kbit/s", 10, more(3));
 
         let input = RemoteInput::new();
         let key = |key| {

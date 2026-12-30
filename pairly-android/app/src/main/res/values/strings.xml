@@ -182,6 +182,15 @@
     <string name="files_open">Open</string>
     <string name="files_no_app">No app here opens this kind of file</string>
     <string name="files_download_failed">Couldn\'t download %1$s: %2$s</string>
+    <string name="pc_screen_resolution">Resolution: %1$s</string>
+    <string name="pc_screen_resolution_now">In use</string>
+    <string name="pc_screen_resolution_auto">Automatic</string>
+    <string name="pc_screen_resolution_auto_short">Auto</string>
+    <string name="pc_screen_resolution_1080">1080p (sharpest)</string>
+    <string name="pc_screen_resolution_720">720p</string>
+    <string name="pc_screen_resolution_480">480p</string>
+    <string name="pc_screen_resolution_360">360p (least data)</string>
+    <string name="pc_screen_resolution_update">Update Pairly on %1$s to choose the resolution</string>
     <string name="pc_screen_rotate">Turn the view</string>
     <string name="pc_screen_zoom">Zoom in</string>
     <string name="pc_screen_fit">Fit to screen</string>

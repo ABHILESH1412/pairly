@@ -23,6 +23,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.util.Log
+import android.view.Surface
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -30,13 +31,18 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.core.content.IntentCompat
+import dev.pairly.android.AppSettings
 import dev.pairly.android.Notifications
 import dev.pairly.android.Pairly
 import dev.pairly.android.R
 import dev.pairly.android.device.PairlyAccessibility
+import dev.pairly.android.helper.VideoSize
+import dev.pairly.android.helper.makeKeyFrame
+import dev.pairly.android.helper.setBitRate
 import dev.pairly.core.ffi.PairlyException
 import dev.pairly.core.ffi.ScreenHandler
 import dev.pairly.core.ffi.ScreenInputData
+import dev.pairly.core.ffi.ScreenQualityData
 
 /**
  * Shows this phone's screen to a paired PC that asks (over Wi-Fi or the internet relay), and lets it control
@@ -49,11 +55,14 @@ import dev.pairly.core.ffi.ScreenInputData
 class PhoneScreen(context: Context) : ScreenHandler {
     private val context = context.applicationContext
 
-    override fun startSharing(deviceId: String, deviceName: String) {
+    override fun startSharing(deviceId: String, deviceName: String, quality: ScreenQualityData) {
         val sharing = ScreenShareService.device ?: ShellScreen.device
         if (sharing != null && sharing != deviceId) {
             throw PairlyException.Failed("the screen is already shared with another device")
         }
+        PhoneScreen.quality = quality
+        // The PC that's watching wants another picture.
+        if (sharing != null && (ShellScreen.change(context) || ScreenShareService.change())) return
         // The screen helper (started over adb) shares without asking; starting it may take a
         // few seconds, so not on the caller's thread. One at a time; a PC that gives up
         // meanwhile isn't shared with after all.
@@ -110,8 +119,11 @@ class PhoneScreen(context: Context) : ScreenHandler {
     override fun disconnected(deviceId: String) = stopSharing(deviceId)
 
     // Watching a PC's screen: hand its stream to the open viewer.
-    override fun viewerStarted(deviceId: String, width: UInt, height: UInt) =
-        PcScreenSession.deliver(deviceId, PcScreenSession.Event.Started(width.toInt(), height.toInt()))
+    override fun viewerResolution(internet: Boolean): UShort? =
+        AppSettings.screenResolution(context, internet)?.toUShort()
+
+    override fun viewerStarted(deviceId: String, width: UInt, height: UInt, resizable: Boolean) =
+        PcScreenSession.deliver(deviceId, PcScreenSession.Event.Started(width.toInt(), height.toInt(), resizable))
 
     override fun viewerFrame(deviceId: String, data: ByteArray, key: Boolean) =
         PcScreenSession.deliver(deviceId, PcScreenSession.Event.Frame(data, key))
@@ -152,6 +164,11 @@ class PhoneScreen(context: Context) : ScreenHandler {
         const val EXTRA_NAME = "name"
         const val ASK_ID = 40
         private const val REQUEST_CONSENT = 41
+
+        /** What the PC last asked for: a recording takes it when it starts. */
+        @Volatile
+        var quality = ScreenQualityData(shortSide = 720u, fps = 30u, bitsPerSecond = 6_000_000u)
+            private set
     }
 }
 
@@ -236,10 +253,13 @@ class ScreenShareService : Service() {
     @Volatile
     private var recorder: android.media.AudioRecord? = null
     private var projection: MediaProjection? = null
+    private var thread: HandlerThread? = null
+    @Volatile
+    private var stopReason: String? = null
+
+    // The video, only touched on that thread.
     private var display: VirtualDisplay? = null
     private var encoder: MediaCodec? = null
-    private var thread: HandlerThread? = null
-    private var stopReason: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -264,13 +284,14 @@ class ScreenShareService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0,
         )
         device = target
-        runCatching { startRecording(target, intent.getIntExtra(EXTRA_RESULT, 0), data) }
-            .onFailure {
-                Log.w(PhoneScreen.TAG, "screen recording failed", it)
-                stopReason = getString(R.string.screen_failed, it.message ?: it.javaClass.simpleName)
-                stopSelf()
-            }
+        runCatching { startRecording(target, intent.getIntExtra(EXTRA_RESULT, 0), data) }.onFailure(::failed)
         return START_NOT_STICKY
+    }
+
+    private fun failed(e: Throwable) {
+        Log.w(PhoneScreen.TAG, "screen recording failed", e)
+        stopReason = getString(R.string.screen_failed, e.message ?: e.javaClass.simpleName)
+        stopSelf()
     }
 
     private fun startRecording(target: String, resultCode: Int, data: Intent) {
@@ -289,27 +310,51 @@ class ScreenShareService : Service() {
             },
             handler,
         )
+        val video = Runnable { runCatching { startVideo(mp, handler, target) }.onFailure(::failed) }
+        handler.post(video)
+        restartVideo = { handler.post(video) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { startSound(mp, target) }.onFailure { Log.w(PhoneScreen.TAG, "no sound with the screen", it) }
+        }
+    }
 
-        // The whole screen, scaled so its longer side is at most MAX_SIDE (even sizes). For a PC
-        // watching over the internet relay: smaller, fewer bits and frames, to fit mobile data.
-        val internet = Pairly.screenOverInternet(target)
-        val (sw, sh) = screenSize()
-        val (w, h) = scaled(sw, sh, if (internet) INTERNET_SIDE else MAX_SIDE)
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, if (internet) INTERNET_BIT_RATE else BIT_RATE)
-            setInteger(MediaFormat.KEY_FRAME_RATE, if (internet) INTERNET_FRAME_RATE else FRAME_RATE)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            // Repeat the last frame when nothing changes, so a still screen keeps flowing.
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
+    /**
+     * The whole screen into the encoder, as the PC wants it at the moment. Called again when it
+     * wants something else: the one prompt Android showed is good for one display only, so that
+     * stays and gets a new encoder.
+     */
+    private fun startVideo(mp: MediaProjection, handler: Handler, target: String) {
+        val quality = PhoneScreen.quality
+        display?.surface = null
+        encoder?.let {
+            encoder = null
+            runCatching { it.stop() }
+            it.release()
         }
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         encoder = codec
+        val (sw, sh) = screenSize()
+        val (w, h) = VideoSize.fit(sw, sh, VideoSize.longest(sw, sh, quality.shortSide.toInt()), codec)
+        val fps = quality.fps.toInt()
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, quality.bitsPerSecond.toInt())
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            // The display may well show 120 a second.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            // Repeat the last frame when nothing changes, so a still screen keeps flowing.
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
+        }
         codec.setCallback(
             object : MediaCodec.Callback() {
                 override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
 
                 override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    // The last of an encoder that was replaced.
+                    if (codec !== encoder) return
                     val buffer = runCatching { codec.getOutputBuffer(index) }.getOrNull()
                     if (buffer != null && info.size > 0) {
                         val bytes = ByteArray(info.size)
@@ -317,18 +362,15 @@ class ScreenShareService : Service() {
                         buffer.get(bytes, 0, info.size)
                         val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                         val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                        if (Pairly.screenFrame(target, bytes, key, config)) {
-                            runCatching {
-                                codec.setParameters(
-                                    Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) },
-                                )
-                            }
-                        }
+                        val feedback = Pairly.screenFrame(target, bytes, key, config)
+                        feedback?.bitsPerSecond?.let { codec.setBitRate(it.toInt()) }
+                        if (feedback?.keyFrame == true) codec.makeKeyFrame()
                     }
                     runCatching { codec.releaseOutputBuffer(index, false) }
                 }
 
                 override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                    if (codec !== encoder) return
                     Log.w(PhoneScreen.TAG, "encoder error", e)
                     stopReason = getString(R.string.screen_failed, e.diagnosticInfo)
                     stopSelf()
@@ -341,23 +383,28 @@ class ScreenShareService : Service() {
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val surface = codec.createInputSurface()
         codec.start()
+        show(mp, handler, surface, w, h)
+        Pairly.screenStarted(target, w, h, live = false)
+        Log.i(PhoneScreen.TAG, "sharing the screen at ${w}x$h, $fps a second, ${quality.bitsPerSecond} bit/s")
+    }
+
+    private fun show(mp: MediaProjection, handler: Handler, surface: Surface, w: Int, h: Int) {
+        val density = resources.displayMetrics.densityDpi
+        display?.let {
+            it.resize(w, h, density)
+            it.surface = surface
+            return
+        }
         display = mp.createVirtualDisplay(
             "Pairly",
             w,
             h,
-            resources.displayMetrics.densityDpi,
+            density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             surface,
             null,
             handler,
         )
-        Pairly.screenStarted(target, w, h, live = false)
-        Log.i(PhoneScreen.TAG, "sharing the screen at ${w}x$h${if (internet) " over the internet" else ""}")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        ) {
-            runCatching { startSound(mp, target) }.onFailure { Log.w(PhoneScreen.TAG, "no sound with the screen", it) }
-        }
     }
 
     /** What the phone plays (media and games; never calls), 48 kHz stereo, to the PC. */
@@ -425,13 +472,22 @@ class ScreenShareService : Service() {
 
     override fun onDestroy() {
         recorder = null
-        runCatching { display?.release() }
-        runCatching { encoder?.stop() }
-        runCatching { encoder?.release() }
-        runCatching { projection?.stop() }
-        thread?.quitSafely()
-        device?.let { Pairly.screenStopped(it, stopReason ?: getString(R.string.screen_stopped_phone)) }
+        restartVideo = null
+        val target = device
         device = null
+        val end = {
+            runCatching { display?.release() }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            encoder = null
+            runCatching { projection?.stop() }
+            target?.let { Pairly.screenStopped(it, stopReason ?: getString(R.string.screen_stopped_phone)) }
+        }
+        // On the video's own thread, after what it's doing.
+        thread?.let {
+            Handler(it.looper).post { end() }
+            it.quitSafely()
+        } ?: end()
         super.onDestroy()
     }
 
@@ -445,15 +501,16 @@ class ScreenShareService : Service() {
         private const val EXTRA_DATA = "data"
         private const val ACTION_STOP = "dev.pairly.android.screen.STOP"
         private const val ONGOING_ID = 42
-        internal const val MAX_SIDE = 1600
-        internal const val BIT_RATE = 6_000_000
-        internal const val INTERNET_SIDE = 1280
-        internal const val INTERNET_BIT_RATE = 1_500_000
-        internal const val INTERNET_FRAME_RATE = 20
         private const val SOUND_RATE = 48_000
         /** 20 ms of 48 kHz 16-bit stereo. */
         private const val SOUND_PIECE = 3_840
-        internal const val FRAME_RATE = 30
+
+        /** While recording: starts its video over. */
+        @Volatile
+        private var restartVideo: (() -> Unit)? = null
+
+        /** Go on as [PhoneScreen.quality] says now; false when nothing is being recorded. */
+        fun change(): Boolean = restartVideo?.invoke() != null
 
         fun start(context: Context, device: String, name: String, resultCode: Int, data: Intent) {
             context.startForegroundService(
@@ -467,13 +524,6 @@ class ScreenShareService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, ScreenShareService::class.java))
-        }
-
-        /** Fit the longer side within [maxSide], keeping the shape, with even sizes. */
-        fun scaled(width: Int, height: Int, maxSide: Int = MAX_SIDE): Pair<Int, Int> {
-            val scale = minOf(1f, maxSide.toFloat() / maxOf(width, height))
-            fun even(v: Float) = (v.toInt() / 2) * 2
-            return even(width * scale) to even(height * scale)
         }
     }
 }

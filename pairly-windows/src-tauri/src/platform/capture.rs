@@ -1,23 +1,18 @@
-//! Recording this PC's main screen for a phone to watch: Windows' desktop duplication hands
-//! over each new picture of the screen (from the graphics card), which is shrunk to fit 1080p
-//! (see [`output_size`]), has the pointer drawn in, and is encoded to H.264
-//! (OpenH264, tuned for screen content) at up to 30 frames a second. Nothing is sent while the
-//! screen doesn't change, apart from one picture a second so the phone knows it's still there.
-//! For a viewer on the internet relay the stream is lighter: 1280×720, 1.5 Mbit/s, 20 a second.
+//! Recording this PC's main screen for another device to watch: Windows' desktop duplication
+//! hands over each new picture of the screen (from the graphics card), which is shrunk to the
+//! resolution the viewer wants (see [`Quality`]), has the pointer drawn in, and is encoded to
+//! H.264 (OpenH264, tuned for screen content). Nothing is sent while the screen doesn't change,
+//! apart from one picture a second so the viewer knows it's still there.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The video fits 1920×1080 (or 1080×1920 for an upright screen): see [`output_size`].
-const MAX_SIDE: u32 = 1920;
-const MAX_OTHER_SIDE: u32 = 1080;
-/// Over the internet relay: 1280×720, so 1.5 Mbit/s still looks sharp.
-const INTERNET_SIDE: u32 = 1280;
-const INTERNET_OTHER_SIDE: u32 = 720;
+use pairly_plugins::screen::Quality;
 
 pub enum Event {
-    /// The video's size; returning false stops the recording.
+    /// The video's size, at the start and whenever it changes or the viewer asked again: what
+    /// follows goes on from a key frame. Returning false stops the recording.
     Started { width: u32, height: u32 },
     /// One H.264 access unit (Annex B); returning true asks for a key frame next.
     Frame { data: Vec<u8>, key: bool },
@@ -36,27 +31,51 @@ pub enum End {
     Switch,
 }
 
-/// The video's size, once told to the viewer: the same from every source.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Size(Option<(u32, u32)>);
+/// The video the viewer wants. It can ask again while the recording runs.
+pub struct Wanted(Mutex<(Quality, u32)>);
 
-impl Size {
-    /// Tell the viewer the size, the first time. False: it doesn't want the video.
-    pub fn agree(&mut self, width: u32, height: u32, on_event: &OnEvent) -> anyhow::Result<bool> {
-        match self.0 {
-            Some(told) if told == (width, height) => Ok(true),
-            Some(_) => anyhow::bail!("the screen's size changed"),
-            None => {
-                self.0 = Some((width, height));
-                Ok(on_event(Event::Started { width, height }))
-            }
-        }
+impl Wanted {
+    pub fn new(quality: Quality) -> Self {
+        Self(Mutex::new((quality, 0)))
+    }
+
+    /// Its quality, and how many times it asked again.
+    pub fn get(&self) -> (Quality, u32) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change(&self, quality: Quality) {
+        let mut wanted = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *wanted = (quality, wanted.1 + 1);
+    }
+
+    /// The link takes this much at the moment: the same video goes on, with that.
+    pub fn set_bitrate(&self, kbit: u32) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).0.kbit = kbit;
     }
 }
 
+/// What the viewer was last told about the video, whichever source it came from: its size, and
+/// which request that answered.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Size(Option<(u32, u32, u32)>);
+
+impl Size {
+    /// Tell the viewer the size, unless it was told already. `asked`: see [`Wanted::get`].
+    /// False: it doesn't want the video.
+    pub fn agree(&mut self, width: u32, height: u32, asked: u32, on_event: &OnEvent) -> bool {
+        let told = self.0.replace((width, height, asked));
+        told == self.0 || on_event(Event::Started { width, height })
+    }
+}
+
+/// A monitor on the desktop: (x, y, width, height) in pixels.
+type Monitor = (i32, i32, u32, u32);
+
 pub struct Recording {
     stop: Arc<AtomicBool>,
-    monitor: (i32, i32, u32, u32),
+    wanted: Arc<Wanted>,
+    monitor: Arc<Mutex<Monitor>>,
 }
 
 impl Recording {
@@ -64,9 +83,14 @@ impl Recording {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// The recorded monitor on the desktop: (x, y, width, height) in pixels.
-    pub fn monitor(&self) -> (i32, i32, u32, u32) {
-        self.monitor
+    /// The viewer asked again: go on with this quality, after telling it the size once more.
+    pub fn change(&self, quality: Quality) {
+        self.wanted.change(quality);
+    }
+
+    /// The recorded monitor.
+    pub fn monitor(&self) -> Monitor {
+        *self.monitor.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -74,35 +98,6 @@ impl Drop for Recording {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// Pick the video's size: the screen, shrunk (keeping its shape) to fit 1080p, which every
-/// phone's hardware decoder takes. Bigger pictures (a 1920×1200 laptop screen is already
-/// past it) need a decoder level many phones lack, and they then show nothing at all. Both
-/// sides a multiple of 8, as H.264 decoders prefer.
-pub fn output_size(width: u32, height: u32) -> (u32, u32) {
-    fit(width, height, MAX_SIDE, MAX_OTHER_SIDE)
-}
-
-/// The video's size for a viewer on the internet relay: like [`output_size`], within 720p.
-pub fn internet_size(width: u32, height: u32) -> (u32, u32) {
-    fit(width, height, INTERNET_SIDE, INTERNET_OTHER_SIDE)
-}
-
-fn fit(width: u32, height: u32, side: u32, other_side: u32) -> (u32, u32) {
-    let (width, height) = (width.max(8), height.max(8));
-    let (max_w, max_h) = if width >= height {
-        (side, other_side)
-    } else {
-        (other_side, side)
-    };
-    // The smaller of the two shrink ratios, never enlarging.
-    let (w, h) = if u64::from(width) * u64::from(max_h) > u64::from(height) * u64::from(max_w) {
-        (max_w.min(width), (u64::from(height) * u64::from(max_w.min(width)) / u64::from(width)) as u32)
-    } else {
-        ((u64::from(width) * u64::from(max_h.min(height)) / u64::from(height)) as u32, max_h.min(height))
-    };
-    ((w & !7).max(8), (h & !7).max(8))
 }
 
 /// Scale a BGRA picture (`sw` × `sh`, rows `pitch` bytes apart) to `ow` × `oh` into `out`
@@ -170,20 +165,24 @@ struct Encoder {
     yuv: openh264::formats::YUVBuffer,
     width: u32,
     height: u32,
+    kbit: u32,
 }
 
 impl Encoder {
-    /// `internet`: the lighter stream for a viewer on the relay.
-    fn new(width: u32, height: u32, internet: bool) -> anyhow::Result<Self> {
+    /// For pictures of `width` × `height`, at the quality's bitrate and frame rate.
+    fn new(width: u32, height: u32, quality: &Quality) -> anyhow::Result<Self> {
         use openh264::encoder::{
-            BitRate, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType,
+            BitRate, EncoderConfig, FrameRate, IntraFramePeriod, QpRange, RateControlMode,
+            UsageType,
         };
-        let (bps, fps) = if internet { (1_500_000, 20.0) } else { (6_000_000, 30.0) };
         let config = EncoderConfig::new()
             .usage_type(UsageType::ScreenContentRealTime)
-            .bitrate(BitRate::from_bps(bps))
+            .bitrate(BitRate::from_bps(quality.kbit * 1000))
             .rate_control_mode(RateControlMode::Bitrate)
-            .max_frame_rate(FrameRate::from_hz(fps))
+            // For screens it would keep to 26–35 by itself: a film then takes several times the
+            // bitrate, and a page gets no sharper even with bits to spare.
+            .qp(QpRange::new(18, 48))
+            .max_frame_rate(FrameRate::from_hz(quality.fps as f32))
             // A key frame every few seconds, so a lost picture doesn't linger.
             .intra_frame_period(IntraFramePeriod::from_num_frames(150))
             .skip_frames(false);
@@ -196,7 +195,37 @@ impl Encoder {
             yuv: openh264::formats::YUVBuffer::new(width as usize, height as usize),
             width,
             height,
+            kbit: quality.kbit,
         })
+    }
+
+    /// Go on at another bitrate. The video needs no key frame for that, but the encoder must
+    /// have made its first one.
+    fn set_bitrate(&mut self, kbit: u32) {
+        use openh264_sys2::{
+            ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, SBitrateInfo, SPATIAL_LAYER_0,
+        };
+        if kbit == self.kbit {
+            return;
+        }
+        let mut rate = SBitrateInfo {
+            iLayer: SPATIAL_LAYER_0,
+            iBitrate: i32::try_from(kbit.saturating_mul(1000)).unwrap_or(i32::MAX),
+        };
+        // It takes no bitrate above its limit, so that goes first on the way up.
+        let mut options = [ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_BITRATE];
+        if kbit < self.kbit {
+            options.reverse();
+        }
+        // SAFETY: both options take this structure, and only read it.
+        let set = options.map(|option| unsafe {
+            self.inner
+                .raw_api()
+                .set_option(option, (&raw mut rate).cast())
+        });
+        if set == [0, 0] {
+            self.kbit = kbit;
+        }
     }
 
     /// Encode one BGRA picture; (access unit, key frame), or None if the encoder skipped it.
@@ -217,17 +246,20 @@ impl Encoder {
     }
 }
 
-/// Start recording the main screen (`internet`: the lighter stream for a viewer on the relay);
-/// events go to `on_event` from the recording's own thread.
-pub fn start(internet: bool, on_event: OnEvent) -> anyhow::Result<Recording> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let monitor = imp::main_monitor()?;
-    let flag = stop.clone();
+/// Start recording the main screen; events go to `on_event` from the recording's own thread.
+pub fn start(wanted: Arc<Wanted>, on_event: OnEvent) -> anyhow::Result<Recording> {
+    let recording = Recording {
+        stop: Arc::default(),
+        wanted,
+        monitor: Arc::new(Mutex::new(imp::main_monitor()?)),
+    };
+    let flag = recording.stop.clone();
+    let (wanted, monitor) = (recording.wanted.clone(), recording.monitor.clone());
     std::thread::Builder::new()
         .name("pairly-cast".into())
         .spawn(move || {
             imp::stay_on(true);
-            let result = follow(&flag, &on_event, internet);
+            let result = follow(&flag, &on_event, &wanted, &monitor);
             imp::stay_on(false);
             let reason = match result {
                 Ok(()) => "the screen sharing ended".to_owned(),
@@ -240,11 +272,16 @@ pub fn start(internet: bool, on_event: OnEvent) -> anyhow::Result<Recording> {
                 on_event(Event::Stopped(reason));
             }
         })?;
-    Ok(Recording { stop, monitor })
+    Ok(recording)
 }
 
 /// Record the user's desktop, or the lock screen while the PC is locked, through both.
-fn follow(stop: &AtomicBool, on_event: &OnEvent, internet: bool) -> anyhow::Result<()> {
+fn follow(
+    stop: &AtomicBool,
+    on_event: &OnEvent,
+    wanted: &Wanted,
+    monitor: &Mutex<Monitor>,
+) -> anyhow::Result<()> {
     use crate::locked;
     // Unlocking: the user's desktop may take a moment to be there again.
     const SETTLE: Duration = Duration::from_secs(5);
@@ -255,10 +292,14 @@ fn follow(stop: &AtomicBool, on_event: &OnEvent, internet: bool) -> anyhow::Resu
     while !stop.load(Ordering::SeqCst) {
         let locked = locked::locked();
         tracing::info!(locked, "recording the screen");
+        // Its resolution may be another one by now.
+        if let Ok(now) = imp::main_monitor() {
+            *monitor.lock().unwrap_or_else(PoisonError::into_inner) = now;
+        }
         let result = if locked {
-            locked::record(stop, on_event, internet, &mut size)
+            locked::record(stop, on_event, wanted, &mut size)
         } else {
-            imp::record(stop, on_event, internet, &mut size, locked::locked)
+            imp::record(stop, on_event, wanted, &mut size, locked::locked)
         };
         match result {
             Ok(End::Stopped) => break,
@@ -294,10 +335,16 @@ fn follow(stop: &AtomicBool, on_event: &OnEvent, internet: bool) -> anyhow::Resu
 pub fn record_desktop(
     stop: &AtomicBool,
     on_event: &OnEvent,
-    internet: bool,
+    wanted: &Wanted,
     size: &mut Size,
 ) -> anyhow::Result<End> {
-    imp::record(stop, on_event, internet, size, crate::locked::input_desktop_moved)
+    imp::record(
+        stop,
+        on_event,
+        wanted,
+        size,
+        crate::locked::input_desktop_moved,
+    )
 }
 
 #[cfg(windows)]
@@ -328,9 +375,7 @@ mod imp {
     };
     use windows::core::Interface;
 
-    use super::{
-        Encoder, End, Event, OnEvent, Size, draw_pointer, internet_size, output_size, scale_bgra,
-    };
+    use super::{Encoder, End, Event, OnEvent, Size, Wanted, draw_pointer, scale_bgra};
 
     /// Keep the display on while it's being watched (for the calling thread).
     pub fn stay_on(on: bool) {
@@ -355,11 +400,8 @@ mod imp {
     const KEY_EVERY: Duration = Duration::from_secs(2);
     const KEY_EVERY_AT_START: Duration = Duration::from_millis(500);
     const START: Duration = Duration::from_secs(4);
-    const FRAME_GAP: Duration = Duration::from_millis(33);
     /// How often to look whether another desktop (the lock screen) took over.
     const LOOK_EVERY: Duration = Duration::from_millis(250);
-    /// 20 frames a second over the internet relay.
-    const INTERNET_FRAME_GAP: Duration = Duration::from_millis(50);
     /// Screen copies without duplication: about 15 a second.
     const GDI_GAP: Duration = Duration::from_millis(66);
 
@@ -690,29 +732,52 @@ mod imp {
         }
     }
 
+    /// The video as the viewer wants it at the moment.
+    struct Video {
+        /// Which of the viewer's requests this answers.
+        asked: u32,
+        size: (u32, u32),
+        /// Between two pictures, at least.
+        gap: Duration,
+        encoder: Encoder,
+        /// The screen at the video's size, and the same with the pointer.
+        picture: Vec<u8>,
+        frame: Vec<u8>,
+    }
+
+    impl Video {
+        fn new(screen: (u32, u32), wanted: &Wanted) -> anyhow::Result<Self> {
+            let (quality, asked) = wanted.get();
+            let size = quality.fit(screen.0, screen.1);
+            let picture = vec![0u8; (size.0 * size.1 * 4) as usize];
+            Ok(Self {
+                asked,
+                size,
+                gap: Duration::from_millis(1000 / u64::from(quality.fps.max(1))),
+                encoder: Encoder::new(size.0, size.1, &quality)?,
+                frame: picture.clone(),
+                picture,
+            })
+        }
+    }
+
     /// Record until stopped, or until `elsewhere` says another desktop took over (asked a few
     /// times a second, and whenever recording fails).
     pub fn record(
         stop: &AtomicBool,
         on_event: &OnEvent,
-        internet: bool,
+        wanted: &Wanted,
         size: &mut Size,
         elsewhere: fn() -> bool,
     ) -> anyhow::Result<End> {
         let mut cap = Source::open()?;
         let (width, height) = cap.size();
-        let (ow, oh) = if internet {
-            internet_size(width, height)
-        } else {
-            output_size(width, height)
-        };
-        let mut encoder = Encoder::new(ow, oh, internet)?;
-        let gap = if internet { INTERNET_FRAME_GAP } else { FRAME_GAP };
-        if !size.agree(ow, oh, on_event)? {
+        let mut video = Video::new((width, height), wanted)?;
+        if !size.agree(video.size.0, video.size.1, video.asked, on_event) {
             return Ok(End::Stopped);
         }
-        let mut picture = vec![0u8; (ow * oh * 4) as usize];
-        let mut frame = picture.clone();
+        // Whether `cap` holds a picture of the screen, and `video` has it.
+        let mut captured = false;
         let mut have_picture = false;
         let mut want_key = true;
         let mut last_sent = Instant::now() - KEEP_ALIVE;
@@ -728,6 +793,16 @@ mod imp {
                     return Ok(End::Switch);
                 }
             }
+            // Another resolution: the screen as it is goes out at once, even if nothing moves.
+            if wanted.get().1 != video.asked {
+                video = Video::new((width, height), wanted)?;
+                if !size.agree(video.size.0, video.size.1, video.asked, on_event) {
+                    return Ok(End::Stopped);
+                }
+                have_picture = false;
+                want_key = true;
+                last_sent = Instant::now() - KEEP_ALIVE;
+            }
             let fresh = match cap.next() {
                 Ok(fresh) => fresh,
                 Err(_) if elsewhere() => return Ok(End::Switch),
@@ -738,9 +813,11 @@ mod imp {
                     match Source::open() {
                         Ok(c) if c.size() == cap.size() => {
                             cap = c;
+                            captured = false;
                             want_key = true;
                         }
-                        Ok(_) => anyhow::bail!("the screen's size changed"),
+                        // The screen has another resolution now: all over again, with that.
+                        Ok(_) => return Ok(End::Switch),
                         Err(_) => {}
                     }
                     continue;
@@ -748,8 +825,11 @@ mod imp {
                 Err(e) => return Err(e.into()),
             };
             lost = 0;
-            if fresh {
-                cap.read(|src, pitch| scale_bgra(src, pitch, width, height, &mut picture, ow, oh))?;
+            captured |= fresh;
+            let (ow, oh) = video.size;
+            if fresh || (captured && !have_picture) {
+                let picture = &mut video.picture;
+                cap.read(|src, pitch| scale_bgra(src, pitch, width, height, picture, ow, oh))?;
                 have_picture = true;
             }
             if !have_picture {
@@ -766,21 +846,22 @@ mod imp {
                     KEY_EVERY
                 };
             let due = fresh || moved || key_due || last_sent.elapsed() >= KEEP_ALIVE;
-            if !due || last_sent.elapsed() < gap {
+            if !due || last_sent.elapsed() < video.gap {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            frame.copy_from_slice(&picture);
+            video.frame.copy_from_slice(&video.picture);
             last_cursor = (cursor.x, cursor.y);
             if pointer {
                 let x = (cursor.x - cap.origin().0) * ow as i32 / width as i32;
                 let y = (cursor.y - cap.origin().1) * oh as i32 / height as i32;
-                draw_pointer(&mut frame, ow, oh, x, y, 5);
+                draw_pointer(&mut video.frame, ow, oh, x, y, 5);
             }
             if key_due {
                 want_key = true;
             }
-            if let Some((data, key)) = encoder.encode(&frame, want_key)? {
+            video.encoder.set_bitrate(wanted.get().0.kbit);
+            if let Some((data, key)) = video.encoder.encode(&video.frame, want_key)? {
                 want_key = false;
                 last_sent = Instant::now();
                 if key {
@@ -799,7 +880,7 @@ mod imp {
 mod imp {
     use std::sync::atomic::AtomicBool;
 
-    use super::{End, OnEvent, Size};
+    use super::{End, OnEvent, Size, Wanted};
 
     pub fn stay_on(_on: bool) {}
 
@@ -810,7 +891,7 @@ mod imp {
     pub fn record(
         _stop: &AtomicBool,
         _on_event: &OnEvent,
-        _internet: bool,
+        _wanted: &Wanted,
         _size: &mut Size,
         _elsewhere: fn() -> bool,
     ) -> anyhow::Result<End> {
@@ -823,44 +904,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sizes_fit_1080p_and_keep_their_shape() {
-        assert_eq!(output_size(1920, 1080), (1920, 1080));
-        assert_eq!(output_size(3840, 2160), (1920, 1080));
-        // This laptop's 16:10 screen: 1200 rows is past what many phones decode.
-        assert_eq!(output_size(1920, 1200), (1728, 1080));
-        assert_eq!(output_size(2560, 1600), (1728, 1080));
-        // Upright screens fit 1080×1920; small ones aren't enlarged.
-        assert_eq!(output_size(1200, 1920), (1080, 1728));
-        assert_eq!(output_size(1366, 768), (1360, 768));
-        for (w, h) in [(1366, 767), (5120, 1440), (800, 600), (3000, 2000)] {
-            let (ow, oh) = output_size(w, h);
-            assert!(ow % 8 == 0 && oh % 8 == 0 && ow <= 1920 && oh <= 1920);
-            assert!(ow.max(oh) <= 1920 && ow.min(oh) <= 1080, "{w}x{h} -> {ow}x{oh}");
-        }
-    }
-
-    #[test]
-    fn the_size_is_told_once_and_stays() {
-        let told = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let count = told.clone();
-        let on_event: OnEvent = Box::new(move |_| {
-            count.fetch_add(1, Ordering::SeqCst);
+    fn the_size_is_told_when_it_changes_or_was_asked_for() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sizes = told.clone();
+        let on_event: OnEvent = Box::new(move |event| {
+            if let Event::Started { width, height } = event {
+                sizes.lock().expect("sizes").push((width, height));
+            }
             true
         });
         let mut size = Size::default();
-        assert!(size.agree(1280, 720, &on_event).is_ok_and(|go| go));
+        assert!(size.agree(1280, 720, 0, &on_event));
         // Locked, and unlocked again: the viewer's video just goes on.
-        assert!(size.agree(1280, 720, &on_event).is_ok_and(|go| go));
-        assert_eq!(told.load(Ordering::SeqCst), 1);
-        assert!(size.agree(1024, 720, &on_event).is_err());
+        assert!(size.agree(1280, 720, 0, &on_event));
+        assert_eq!(*told.lock().expect("sizes"), [(1280, 720)]);
+        // The lock screen comes in another size (from an older helper).
+        assert!(size.agree(1920, 1080, 0, &on_event));
+        // The viewer asked again: answered, even if nothing changes.
+        assert!(size.agree(1920, 1080, 1, &on_event));
+        assert_eq!(
+            *told.lock().expect("sizes"),
+            [(1280, 720), (1920, 1080), (1920, 1080)]
+        );
+        let refuses: OnEvent = Box::new(|_| false);
+        assert!(!size.agree(640, 360, 2, &refuses));
     }
 
     #[test]
-    fn internet_sizes_fit_720p() {
-        assert_eq!(internet_size(1920, 1080), (1280, 720));
-        assert_eq!(internet_size(1920, 1200), (1152, 720));
-        assert_eq!(internet_size(1080, 1920), (720, 1280));
-        assert_eq!(internet_size(1024, 600), (1024, 600));
+    fn a_change_is_seen_even_to_the_same_quality() {
+        let quality = Quality::new(Some(720), 1080, true);
+        let wanted = Wanted::new(quality);
+        assert_eq!(wanted.get(), (quality, 0));
+        wanted.change(quality);
+        assert_eq!(wanted.get(), (quality, 1));
+        let sharper = Quality::new(Some(1080), 1080, true);
+        wanted.change(sharper);
+        assert_eq!(wanted.get(), (sharper, 2));
+        // Another bitrate is none.
+        wanted.set_bitrate(700);
+        let lighter = Quality {
+            kbit: 700,
+            ..sharper
+        };
+        assert_eq!(wanted.get(), (lighter, 2));
     }
 
     #[test]
@@ -888,7 +974,8 @@ mod tests {
     #[test]
     fn encodes_a_picture() {
         let (w, h) = (64u32, 48u32);
-        let mut enc = Encoder::new(w, h, false).expect("encoder");
+        let quality = Quality::new(None, 1080, false);
+        let mut enc = Encoder::new(w, h, &quality).expect("encoder");
         let picture = vec![128u8; (w * h * 4) as usize];
         let (data, key) = enc
             .encode(&picture, true)
@@ -897,5 +984,48 @@ mod tests {
         assert!(key);
         // Annex B: starts with a start code.
         assert!(data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1]));
+    }
+
+    #[test]
+    fn the_bitrate_changes_without_a_key_frame() {
+        let (w, h) = (480_usize, 272_usize);
+        let quality = Quality::new(Some(360), 1080, false);
+        let mut enc = Encoder::new(w as u32, h as u32, &quality).expect("encoder");
+        // A still page, with noise in a part of it that takes more bits than there are. (Were it
+        // all to change, the encoder would take it for a new scene.)
+        let mut noise = 1_u32;
+        let mut picture = vec![90_u8; w * h * 4];
+        let (mut n, mut keys) = (0, Vec::new());
+        let mut kbit_now = |enc: &mut Encoder| {
+            let mut bytes = 0;
+            // Four times this is less than the encoder's regular key frame needs.
+            for i in 0..36 {
+                for pixel in picture[..w * h].as_chunks_mut::<4>().0 {
+                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    pixel.fill((noise >> 25) as u8);
+                }
+                let encoded = enc.encode(&picture, n == 0).expect("encode");
+                let (data, key) = encoded.expect("a frame");
+                if key {
+                    keys.push(n);
+                }
+                // It settles first.
+                bytes += if i < 16 { 0 } else { data.len() };
+                n += 1;
+            }
+            bytes * 8 * quality.fps as usize / 20_000
+        };
+        let mut rates = vec![(quality.kbit, kbit_now(&mut enc))];
+        for kbit in [400, 3000, 800] {
+            enc.set_bitrate(kbit);
+            assert_eq!(enc.kbit, kbit);
+            rates.push((kbit, kbit_now(&mut enc)));
+        }
+        println!("asked for and got: {rates:?}; key frames: {keys:?}");
+        assert_eq!(keys, [0]);
+        for (asked, got) in rates {
+            let asked = asked as usize;
+            assert!((asked / 2..asked * 3 / 2).contains(&got), "{asked}: {got}");
+        }
     }
 }

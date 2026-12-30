@@ -14,9 +14,12 @@ import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
 import android.view.TextureView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -24,23 +27,31 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.KeyboardCommandKey
 import androidx.compose.material.icons.outlined.ScreenRotation
 import androidx.compose.material.icons.outlined.ZoomInMap
 import androidx.compose.material.icons.outlined.ZoomOutMap
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface as Card
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -65,14 +76,18 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import dev.pairly.android.AppSettings
 import dev.pairly.android.Pairly
 import dev.pairly.android.R
 import dev.pairly.android.ui.KeyCatcher
@@ -92,7 +107,8 @@ import dev.pairly.core.ffi.SwipeDirectionData
 /** The PC's stream reaching the phone (from the core, on its own threads). */
 object PcScreenSession {
     sealed interface Event {
-        data class Started(val width: Int, val height: Int) : Event
+        /** The stream begins, or goes on at another size. [resizable]: the PC follows the chosen resolution. */
+        data class Started(val width: Int, val height: Int, val resizable: Boolean) : Event
         class Frame(val data: ByteArray, val key: Boolean) : Event
         data class Stopped(val reason: String) : Event
         class Audio(val rate: Int, val channels: Int, val data: ByteArray) : Event
@@ -118,7 +134,8 @@ object PcScreenSession {
 /**
  * The PC's screen, full screen, controlled by touch: tap to click, hold for a right click, drag
  * to drag, two fingers to scroll, pinch to zoom, three fingers to switch desktop, and buttons to
- * turn the view, zoom and type, with the keys a phone's keyboard doesn't have in a row below.
+ * pick the resolution, turn the view, zoom and type, with the keys a phone's keyboard doesn't have
+ * in a row below.
  */
 class PcScreenActivity : ComponentActivity() {
     private lateinit var device: String
@@ -213,23 +230,97 @@ private class Speaker {
     }
 }
 
-/** Hardware H.264 decoding straight onto a surface, fed frame by frame. */
-private class Decoder(surface: Surface, width: Int, height: Int) {
+/**
+ * Shows the PC's video: hardware H.264 decoding straight onto a surface, fed frame by frame. All
+ * of it happens on a thread of its own, in the order it came: a stream that goes on at another
+ * size has its new decoder before its first picture.
+ */
+private class Player {
     private val thread = HandlerThread("pairly-decode").apply { start() }
     private val handler = Handler(thread.looper)
-    private val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+    private var surface: Surface? = null
+    private var size: Pair<Int, Int>? = null
+    private var codec: MediaCodec? = null
     private val freeInputs = ArrayDeque<Int>()
+
+    /** Pictures the decoder hasn't taken yet (or since the last key frame, without a decoder). */
     private val frames = ArrayDeque<ByteArray>()
     private var synced = false
 
-    init {
+    /** Where to show the video from now on, if anywhere. */
+    fun show(on: Surface?) {
+        handler.post {
+            restart(on, size)
+        }
+    }
+
+    /** The stream starts, or goes on at another size: at a key frame. */
+    fun start(width: Int, height: Int) {
+        handler.post {
+            forget()
+            restart(surface, width to height)
+        }
+    }
+
+    /** Start at a key frame; if frames pile up (a slow moment), skip to the next one. */
+    fun push(data: ByteArray, key: Boolean) {
+        handler.post {
+            if (key && (codec == null || frames.size > MAX_BACKLOG)) frames.clear()
+            if (key) synced = true
+            if (!synced) return@post
+            frames.addLast(data)
+            if (frames.size > MAX_WAITING) forget() else drain()
+        }
+    }
+
+    fun stop() {
+        handler.post {
+            forget()
+            restart(surface, null)
+        }
+    }
+
+    fun release() {
+        handler.post {
+            restart(null, null)
+            thread.quitSafely()
+        }
+    }
+
+    /** What came so far is of no use: wait for the next key frame. */
+    private fun forget() {
+        frames.clear()
+        synced = false
+    }
+
+    private fun restart(on: Surface?, video: Pair<Int, Int>?) {
+        codec?.let {
+            // It took the start of the stream with it.
+            forget()
+            codec = null
+            runCatching { it.release() }
+        }
+        freeInputs.clear()
+        if (on !== surface) surface?.release()
+        surface = on
+        size = video
+        if (on == null || video == null) return
+        codec = runCatching { decoder(on, video.first, video.second) }
+            .onFailure { Log.w(PhoneScreen.TAG, "can't decode ${video.first}x${video.second}", it) }
+            .getOrNull()
+    }
+
+    private fun decoder(on: Surface, width: Int, height: Int): MediaCodec {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
-        codec.setCallback(
+        val new = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        new.setCallback(
             object : MediaCodec.Callback() {
                 override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                    // (Not one that was replaced meanwhile.)
+                    if (codec !== this@Player.codec) return
                     freeInputs.addLast(index)
                     drain()
                 }
@@ -246,22 +337,18 @@ private class Decoder(surface: Surface, width: Int, height: Int) {
             },
             handler,
         )
-        codec.configure(format, surface, null, 0)
-        codec.start()
-    }
-
-    /** Start at a key frame; if frames pile up (a slow moment), skip to the next one. */
-    fun push(data: ByteArray, key: Boolean) {
-        handler.post {
-            if (key && frames.size > MAX_BACKLOG) frames.clear()
-            if (!synced && !key) return@post
-            synced = true
-            frames.addLast(data)
-            drain()
+        try {
+            new.configure(format, on, null, 0)
+            new.start()
+        } catch (e: Exception) {
+            new.release()
+            throw e
         }
+        return new
     }
 
     private fun drain() {
+        val codec = codec ?: return
         while (freeInputs.isNotEmpty() && frames.isNotEmpty()) {
             val index = freeInputs.removeFirst()
             val frame = frames.removeFirst()
@@ -274,16 +361,11 @@ private class Decoder(surface: Surface, width: Int, height: Int) {
         }
     }
 
-    fun release() {
-        handler.post {
-            runCatching { codec.stop() }
-            runCatching { codec.release() }
-            thread.quitSafely()
-        }
-    }
-
     private companion object {
         const val MAX_BACKLOG = 10
+
+        /** More than this are only kept for a stream that's stuck. */
+        const val MAX_WAITING = 300
     }
 }
 
@@ -346,21 +428,14 @@ private class Viewport {
 private fun PcScreen(device: String, name: String, onRotate: () -> Unit) {
     var size by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
-    val decoderHolder = remember { arrayOfNulls<Decoder>(1) }
-    val surfaceHolder = remember { arrayOfNulls<Surface>(1) }
+    val player = remember { Player() }
     val viewport = remember { Viewport() }
     val waiting = stringResource(R.string.pc_screen_waiting, name)
 
-    fun startDecoder() {
-        val s = surfaceHolder[0] ?: return
-        val (w, h) = size ?: return
-        if (decoderHolder[0] == null) decoderHolder[0] = runCatching { Decoder(s, w, h) }.getOrNull()
-    }
-
-    fun stopDecoder() {
-        decoderHolder[0]?.release()
-        decoderHolder[0] = null
-    }
+    val context = LocalContext.current
+    var resolution by remember { mutableStateOf<Int?>(null) }
+    var resizable by remember { mutableStateOf(false) }
+    var choosing by remember { mutableStateOf(false) }
 
     val sound = remember { Speaker() }
     DisposableEffect(device) {
@@ -368,23 +443,33 @@ private fun PcScreen(device: String, name: String, onRotate: () -> Unit) {
         PcScreenSession.watch(device) { event ->
             when (event) {
                 // State changes go to the main thread.
-                is PcScreenSession.Event.Started -> main.post {
-                    size = event.width to event.height
-                    status = null
-                    startDecoder()
+                is PcScreenSession.Event.Started -> {
+                    player.start(event.width, event.height)
+                    main.post {
+                        size = event.width to event.height
+                        status = null
+                        resizable = event.resizable
+                        resolution = if (event.resizable) {
+                            AppSettings.screenResolution(context, Pairly.screenOverInternet(device))
+                        } else {
+                            null
+                        }
+                    }
                 }
-                is PcScreenSession.Event.Frame -> decoderHolder[0]?.push(event.data, event.key)
-                is PcScreenSession.Event.Stopped -> main.post {
-                    status = event.reason
-                    stopDecoder()
-                    sound.stop()
+                is PcScreenSession.Event.Frame -> player.push(event.data, event.key)
+                is PcScreenSession.Event.Stopped -> {
+                    player.stop()
+                    main.post {
+                        status = event.reason
+                        sound.stop()
+                    }
                 }
                 is PcScreenSession.Event.Audio -> sound.play(event.rate, event.channels, event.data)
             }
         }
         onDispose {
             PcScreenSession.unwatch()
-            stopDecoder()
+            player.release()
             sound.stop()
         }
     }
@@ -422,16 +507,13 @@ private fun PcScreen(device: String, name: String, onRotate: () -> Unit) {
                     TextureView(context).apply {
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-                                surfaceHolder[0] = Surface(texture)
-                                startDecoder()
+                                player.show(Surface(texture))
                             }
 
                             override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
 
                             override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                                stopDecoder()
-                                surfaceHolder[0]?.release()
-                                surfaceHolder[0] = null
+                                player.show(null)
                                 return true
                             }
 
@@ -462,6 +544,11 @@ private fun PcScreen(device: String, name: String, onRotate: () -> Unit) {
             Modifier.align(Alignment.CenterEnd).padding(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            val outdated = stringResource(R.string.pc_screen_resolution_update, name)
+            ResolutionButton(resolution, enabled = resizable) {
+                // Before the PC answered there's nothing to say yet.
+                if (resizable) choosing = true else if (size != null) Toast.makeText(context, outdated, Toast.LENGTH_LONG).show()
+            }
             ScreenButton(Icons.Outlined.ScreenRotation, stringResource(R.string.pc_screen_rotate), onRotate)
             ScreenButton(
                 if (viewport.scale > 1.01f) Icons.Outlined.ZoomInMap else Icons.Outlined.ZoomOutMap,
@@ -485,6 +572,71 @@ private fun PcScreen(device: String, name: String, onRotate: () -> Unit) {
             )
         }
         KeyCatcher(focus, onText = keys::text, onBackspace = { keys.key(KeyData.Backspace) })
+        if (choosing) {
+            ResolutionList(resolution, onClose = { choosing = false }) { picked ->
+                choosing = false
+                if (picked != resolution) {
+                    resolution = picked
+                    AppSettings.setScreenResolution(context, Pairly.screenOverInternet(device), picked)
+                    Pairly.screenResolutionChanged()
+                }
+            }
+        }
+    }
+}
+
+/** What the PC's picture can be asked for in: its shorter side in pixels, or null for automatic. */
+private val RESOLUTIONS = listOf(
+    null to R.string.pc_screen_resolution_auto,
+    1080 to R.string.pc_screen_resolution_1080,
+    720 to R.string.pc_screen_resolution_720,
+    480 to R.string.pc_screen_resolution_480,
+    360 to R.string.pc_screen_resolution_360,
+)
+
+/** Shows the resolution, and opens the list of them. */
+@Composable
+private fun ResolutionButton(resolution: Int?, enabled: Boolean, onClick: () -> Unit) {
+    val short = resolution?.let { "${it}p" } ?: stringResource(R.string.pc_screen_resolution_auto_short)
+    val label = stringResource(R.string.pc_screen_resolution, short)
+    ScreenButton(onClick) {
+        Text(
+            short,
+            // It's an icon more than a text: the same size whatever the phone's font size.
+            fontSize = with(LocalDensity.current) { 12.dp.toSp() },
+            maxLines = 1,
+            softWrap = false,
+            color = LocalContentColor.current.copy(alpha = if (enabled) 1f else 0.4f),
+            modifier = Modifier.semantics { contentDescription = label },
+        )
+    }
+}
+
+/** The list of resolutions, beside the buttons. A touch anywhere else closes it (and only that). */
+@Composable
+private fun ResolutionList(resolution: Int?, onClose: () -> Unit, onPick: (Int?) -> Unit) {
+    BackHandler(onBack = onClose)
+    Box(
+        Modifier.fillMaxSize().clickable(interactionSource = null, indication = null, onClick = onClose),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        Card(Modifier.padding(8.dp).padding(end = 52.dp), shape = MaterialTheme.shapes.large, shadowElevation = 4.dp) {
+            Column(Modifier.width(IntrinsicSize.Max).verticalScroll(rememberScrollState())) {
+                for ((value, label) in RESOLUTIONS) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(label)) },
+                        leadingIcon = {
+                            if (value == resolution) {
+                                Icon(Icons.Outlined.Check, contentDescription = stringResource(R.string.pc_screen_resolution_now))
+                            } else {
+                                Spacer(Modifier.size(24.dp))
+                            }
+                        },
+                        onClick = { onPick(value) },
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -524,15 +676,20 @@ private fun KeyBar(device: String, keys: PcKeys, upright: Boolean, modifier: Mod
 
 /** A small see-through button over the PC's screen. */
 @Composable
-private fun ScreenButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun ScreenButton(onClick: () -> Unit, content: @Composable () -> Unit) {
     FilledTonalIconButton(
         onClick = onClick,
         colors = IconButtonDefaults.filledTonalIconButtonColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
         ),
         modifier = Modifier.size(44.dp),
-    ) { Icon(icon, contentDescription = label) }
+        content = content,
+    )
 }
+
+@Composable
+private fun ScreenButton(icon: ImageVector, label: String, onClick: () -> Unit) =
+    ScreenButton(onClick) { Icon(icon, contentDescription = label) }
 
 /** How a two-finger touch is read: undecided yet, pinching (zoom and move), or scrolling. */
 private enum class TwoFingers { Undecided, Pinch, Scroll }

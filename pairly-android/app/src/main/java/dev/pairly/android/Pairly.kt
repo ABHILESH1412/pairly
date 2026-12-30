@@ -20,6 +20,7 @@ import dev.pairly.core.ffi.MediaActionData
 import dev.pairly.core.ffi.NodeOptions
 import dev.pairly.core.ffi.LaserActionData
 import dev.pairly.core.ffi.NodeSetup
+import dev.pairly.core.ffi.ScreenFeedbackData
 import dev.pairly.core.ffi.ScreenInputData
 import dev.pairly.core.ffi.PowerActionData
 import dev.pairly.android.device.PhonePower
@@ -338,16 +339,21 @@ object Pairly {
             .onFailure { Log.w(TAG, "screen start not sent", it) }
     }
 
-    /**
-     * One encoded frame for the PC; skipped quietly if the link can't keep up. Returns true when
-     * the encoder should make a key frame now (frames were skipped, the PC needs one to resume).
-     */
-    /** The PC watches over the internet relay: share a lighter stream. */
+    /** Whether the device is reached through the internet relay. */
     fun screenOverInternet(device: String): Boolean =
         runCatching { node?.screenOverInternet(device) }.getOrNull() == true
 
-    fun screenFrame(device: String, data: ByteArray, key: Boolean, config: Boolean): Boolean =
-        runCatching { node?.screenFrame(device, data, key, config) }.getOrNull() == true
+    /** Another resolution was chosen ([AppSettings.screenResolution]): the PC being watched changes to it. */
+    fun screenResolutionChanged() {
+        node?.screenResolutionChanged()
+    }
+
+    /**
+     * One encoded frame for the PC; skipped quietly if the link can't keep up. Returns what the
+     * encoder should do for the link: make a key frame now, go on at another bitrate.
+     */
+    fun screenFrame(device: String, data: ByteArray, key: Boolean, config: Boolean): ScreenFeedbackData? =
+        runCatching { node?.screenFrame(device, data, key, config) }.getOrNull()
 
     /** The camera is filming for a PC. */
     fun cameraStarted(device: String, width: Int, height: Int) {

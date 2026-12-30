@@ -8,8 +8,9 @@
   <style>
     body { background: #111; color: #eee; overflow: hidden; }
     .viewer { display: flex; flex-direction: column; height: 100vh; }
-    .stage { flex: 1; min-height: 0; display: grid; place-items: center; position: relative; }
-    canvas { max-width: 100%; max-height: 100%; touch-action: none; cursor: pointer; background: #000; }
+    .stage { flex: 1; min-height: 0; display: grid; place-items: center; position: relative; container-type: size; }
+    /* As big as the window allows, whatever the video's resolution (--shape: its width / height). */
+    canvas { width: min(100cqw, 100cqh * var(--shape, 0.46)); height: auto; max-width: 100%; max-height: 100%; touch-action: none; cursor: pointer; background: #000; }
     canvas.pc { cursor: default; outline: none; }
     canvas.idle { visibility: hidden; }
     .status { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: #ccc; }
@@ -17,10 +18,18 @@
     .status .big { font-size: 42px; margin-bottom: 10px; }
     .status button { margin-top: 18px; border: none; border-radius: 999px; padding: 9px 22px; background: #534AB7; color: #fff; font: inherit; cursor: pointer; }
     .status button[hidden] { display: none; }
-    .keys { display: flex; justify-content: center; gap: 28px; padding: 8px; background: #1b1b1b; }
-    .keys button { background: transparent; border: none; color: #ddd; font-size: 20px; width: 48px; height: 36px; border-radius: 10px; }
-    .keys button:hover { background: #2c2c2c; }
-    .keys button.on { background: #534AB7; color: #fff; }
+    .bar { position: relative; display: flex; justify-content: center; background: #1b1b1b; }
+    .keys { display: flex; justify-content: center; gap: min(28px, 4vw); padding: 8px 4px; }
+    .bar button { background: transparent; border: none; color: #ddd; font-size: 20px; width: 48px; height: 36px; border-radius: 10px; }
+    .bar button:enabled:hover { background: #2c2c2c; }
+    .bar button.on, .bar button.on:hover { background: #534AB7; color: #fff; }
+    .bar .resolution { align-self: center; width: 62px; margin-left: min(20px, 2vw); font-size: 13px; font-weight: 500; }
+    .backdrop { position: fixed; inset: 0; z-index: 1; }
+    .choices { position: fixed; z-index: 2; right: 8px; bottom: 56px; min-width: 190px; padding: 6px; border-radius: 12px; background: #262626; box-shadow: 0 6px 24px rgba(0,0,0,.5); }
+    .choices[hidden], .backdrop[hidden] { display: none; }
+    .choices button { display: block; width: 100%; border: none; border-radius: 8px; padding: 9px 12px 9px 32px; background: transparent; color: #eee; font: inherit; font-size: 14px; text-align: left; position: relative; }
+    .choices button:hover { background: #383838; }
+    .choices button[aria-checked="true"]::before { content: "✓"; position: absolute; left: 11px; }
     .banner { display: flex; align-items: center; justify-content: center; gap: 14px; padding: 8px 14px; background: #534AB7; color: #fff; font-size: 14px; }
     .banner[hidden] { display: none; }
     .banner button { border: none; border-radius: 999px; padding: 4px 14px; background: rgba(255,255,255,.2); color: #fff; font: inherit; cursor: pointer; }
@@ -33,12 +42,17 @@
       <canvas id="video" class="idle" tabindex="0" width="360" height="780"></canvas>
       <div class="status" id="status"><div><div class="big">📲</div><div id="status-text">Asking the phone to share its screen…</div><button id="again" hidden>Try Again</button></div></div>
     </div>
-    <div class="keys">
-      <button data-key="back" title="Back (or right-click)">◁</button>
-      <button data-key="home" title="Home">○</button>
-      <button data-key="recents" title="Recent apps">▢</button>
+    <div class="bar">
+      <div class="keys">
+        <button data-key="back" title="Back (or right-click)">◁</button>
+        <button data-key="home" title="Home">○</button>
+        <button data-key="recents" title="Recent apps">▢</button>
+      </div>
+      <button class="resolution" id="resolution" aria-haspopup="menu" title="Resolution" disabled>Auto</button>
     </div>
   </div>
+  <div class="backdrop" id="backdrop" hidden></div>
+  <div class="choices" id="choices" role="menu" aria-label="Resolution" hidden></div>
   <script src="screen.js"></script>
 </body>
 </html>

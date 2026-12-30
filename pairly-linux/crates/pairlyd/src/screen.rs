@@ -11,9 +11,13 @@
 //! frames go to the viewer, and a phone's touches (or a PC's mouse and keyboard) become
 //! clicks, drags, scrolling and typing here. A notification shows while it lasts.
 //! `[screen] share_with_phones = false` turns it off.
+//!
+//! Whoever watches picks the resolution: the viewer has a menu for it, and the choice is
+//! remembered here, one for the internet and one for local networks.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -24,9 +28,10 @@ use pairly_plugins::input::{
     ButtonAction, InputHost, KeyInput, Modifiers, MouseButton, PointerButton, SpecialKey,
 };
 use pairly_plugins::screen::{
-    ScreenAction, ScreenAudio, ScreenFrame, ScreenHost, ScreenInput, ScreenKey, ScreenPlugin,
-    ScreenStarted, SwipeDirection, TouchAction,
+    Feedback, Quality, RESOLUTIONS, ScreenAction, ScreenAudio, ScreenFrame, ScreenHost,
+    ScreenInput, ScreenKey, ScreenPlugin, ScreenStarted, SwipeDirection, TouchAction,
 };
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 /// About half a second of video.
@@ -66,14 +71,57 @@ struct Cast {
     /// The shared monitor: its place in the desktop and its height (for scrolling).
     monitor: (i32, i32),
     height: u32,
+    /// Its notification was sent, and what it is.
+    notified: bool,
     notification: Option<u32>,
     /// A viewing PC's mouse buttons held down here (let go when the sharing ends).
     held: Vec<MouseButton>,
 }
 
+/// The resolution chosen for watching other screens on a local network and over the internet
+/// (one of [`RESOLUTIONS`]; `None`: automatic).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Resolutions {
+    local: Option<u16>,
+    internet: Option<u16>,
+}
+
+impl Resolutions {
+    fn load(file: &Path) -> Self {
+        let saved: Self = std::fs::read(file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let known = |r: &u16| RESOLUTIONS.contains(r);
+        Self {
+            local: saved.local.filter(known),
+            internet: saved.internet.filter(known),
+        }
+    }
+
+    fn save(self, file: &Path) {
+        let written = serde_json::to_vec_pretty(&self)
+            .map_err(std::io::Error::other)
+            .and_then(|json| std::fs::write(file, json));
+        if let Err(e) = written {
+            warn!(file = %file.display(), error = %e, "can't save the screen resolution");
+        }
+    }
+
+    fn on(&mut self, internet: bool) -> &mut Option<u16> {
+        if internet {
+            &mut self.internet
+        } else {
+            &mut self.local
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LinuxScreen {
     viewers: Mutex<HashMap<DeviceId, Viewer>>,
+    resolutions: Mutex<Resolutions>,
     casts: Mutex<HashMap<DeviceId, Cast>>,
     next_id: Mutex<u64>,
     plugin: OnceLock<Weak<ScreenPlugin>>,
@@ -87,7 +135,8 @@ pub struct LinuxScreen {
 struct Sharing {
     allowed: bool,
     input: Arc<crate::input::LinuxInput>,
-    token_file: std::path::PathBuf,
+    token_file: PathBuf,
+    resolutions_file: PathBuf,
     conn: zbus::Connection,
     runtime: tokio::runtime::Handle,
 }
@@ -116,13 +165,16 @@ impl LinuxScreen {
         &self,
         allowed: bool,
         input: Arc<crate::input::LinuxInput>,
-        data_dir: &std::path::Path,
+        data_dir: &Path,
         conn: zbus::Connection,
     ) {
+        let resolutions_file = data_dir.join("screen-resolution.json");
+        *self.resolutions() = Resolutions::load(&resolutions_file);
         let _ = self.sharing.set(Sharing {
             allowed,
             input,
             token_file: data_dir.join("screencast-token"),
+            resolutions_file,
             conn,
             runtime: tokio::runtime::Handle::current(),
         });
@@ -132,24 +184,51 @@ impl LinuxScreen {
         self.casts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A phone asks to see this screen: start the portal recording.
-    fn start_cast(self: &Arc<Self>, from: &PeerInfo) -> Result<(), String> {
+    fn resolutions(&self) -> MutexGuard<'_, Resolutions> {
+        self.resolutions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The resolution was picked in `peer`'s viewer: remembered for links like this one, and
+    /// the screens being watched change to it.
+    fn choose_resolution(&self, plugin: &ScreenPlugin, peer: DeviceId, resolution: Option<u16>) {
+        let internet = plugin.over_internet(peer);
+        info!(device = %peer, resolution, internet, "another screen resolution");
+        let chosen = {
+            let mut resolutions = self.resolutions();
+            *resolutions.on(internet) = resolution;
+            *resolutions
+        };
+        if let Some(sharing) = self.sharing.get() {
+            chosen.save(&sharing.resolutions_file);
+        }
+        plugin.resolution_changed();
+    }
+
+    /// A device asks to see this screen: start recording, or change the recording it watches.
+    fn start_cast(self: &Arc<Self>, from: &PeerInfo, quality: Quality) -> Result<(), String> {
         let sharing = self.sharing.get().ok_or("screen sharing isn't ready")?;
         if !sharing.allowed {
             return Err(
                 "this PC doesn't share its screen ([screen] share_with_phones = false)".into(),
             );
         }
-        if self.casts().contains_key(&from.id) {
-            return Ok(());
+        let Quality {
+            long_side,
+            short_side,
+            fps,
+            kbit,
+        } = quality;
+        let quality = format!("{long_side} {short_side} {fps} {kbit}");
+        if let Some(cast) = self.casts().get_mut(&from.id) {
+            info!(device = %from.id, quality, "changing the shared screen's video");
+            return writeln!(cast.stdin, "quality {quality}").map_err(|e| e.to_string());
         }
-        let over_internet = self.plugin().is_some_and(|p| p.over_internet(from.id));
-        let mut cast = crate::desktop_env::command(crate::laser::gtk_binary());
-        cast.arg("--cast").arg(&sharing.token_file);
-        if over_internet {
-            cast.arg("--internet");
-        }
-        let mut child = cast
+        let mut child = crate::desktop_env::command(crate::laser::gtk_binary())
+            .arg("--cast")
+            .arg(&sharing.token_file)
+            .args(["--quality", &quality])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -164,11 +243,12 @@ impl LinuxScreen {
                 stdin,
                 monitor: (0, 0),
                 height: 1080,
+                notified: false,
                 notification: None,
                 held: Vec::new(),
             },
         );
-        info!(device = %from.id, over_internet, "sharing this PC's screen");
+        info!(device = %from.id, quality, "sharing this PC's screen");
         let this = Arc::downgrade(self);
         let peer = from.clone();
         std::thread::Builder::new()
@@ -203,15 +283,20 @@ impl LinuxScreen {
                 let (w, h) = (u32::from_be_bytes(num(0)), u32::from_be_bytes(num(4)));
                 let at = (i32::from_be_bytes(num(8)), i32::from_be_bytes(num(12)));
                 let height = u32::from_be_bytes(num(20));
+                let mut notified = true;
                 if let Some(cast) = self.casts().get_mut(&peer.id) {
                     cast.monitor = at;
                     cast.height = height.max(1);
+                    notified = std::mem::replace(&mut cast.notified, true);
                 }
-                self.notify_cast(peer);
+                if !notified {
+                    self.notify_cast(peer);
+                }
                 let screen = ScreenStarted {
                     width: w,
                     height: h,
                     live: false,
+                    resizable: true,
                 };
                 if let Err(e) = plugin.started(peer.id, screen) {
                     warn!(device = %peer.id, error = %e, "can't start sharing the screen");
@@ -224,11 +309,19 @@ impl LinuxScreen {
                     config: false,
                     data: body[1..].to_vec(),
                 };
-                // The link fell behind: ask for a key frame to resume from.
-                if let Ok(true) = plugin.frame(peer.id, &frame)
+                // What the link asks of the encoder: a key frame to go on from after it fell
+                // behind, or fewer bits (and more again later).
+                let feedback = plugin.frame(peer.id, &frame).unwrap_or_default();
+                if feedback != Feedback::default()
                     && let Some(cast) = self.casts().get_mut(&peer.id)
                 {
-                    let _ = writeln!(cast.stdin, "key");
+                    if let Some(kbit) = feedback.kbit {
+                        info!(device = %peer.id, kbit, "the shared screen's bitrate follows the link");
+                        let _ = writeln!(cast.stdin, "bitrate {kbit}");
+                    }
+                    if feedback.key_frame {
+                        let _ = writeln!(cast.stdin, "key");
+                    }
                 }
                 false
             }
@@ -578,6 +671,8 @@ impl LinuxScreen {
             None => {
                 if line.trim() == "stop" {
                     let _ = plugin.request(peer, ScreenAction::Stop);
+                } else if let Some(resolution) = parse_resolution(line) {
+                    self.choose_resolution(&plugin, peer, resolution);
                 }
                 return;
             }
@@ -616,6 +711,14 @@ fn write_loop(mut stdin: ChildStdin, rx: &std::sync::mpsc::Receiver<Vec<u8>>) {
         if stdin.write_all(&msg).and_then(|()| stdin.flush()).is_err() {
             break;
         }
+    }
+}
+
+/// `resolution auto|1080|720|…`: another one was picked in the viewer.
+fn parse_resolution(line: &str) -> Option<Option<u16>> {
+    match line.trim().strip_prefix("resolution ")? {
+        "auto" => Some(None),
+        r => r.parse().ok().filter(|r| RESOLUTIONS.contains(r)).map(Some),
     }
 }
 
@@ -920,13 +1023,13 @@ fn read_message(r: &mut impl std::io::Read) -> Option<(u8, Vec<u8>)> {
 }
 
 impl ScreenHost for LinuxScreen {
-    fn start_sharing(&self, from: &PeerInfo) -> Result<(), String> {
+    fn start_sharing(&self, from: &PeerInfo, quality: Quality) -> Result<(), String> {
         let this = self
             .this
             .get()
             .and_then(Weak::upgrade)
             .ok_or("screen sharing isn't ready")?;
-        this.start_cast(from)
+        this.start_cast(from, quality)
     }
 
     fn stop_sharing(&self, from: &PeerInfo) {
@@ -939,17 +1042,25 @@ impl ScreenHost for LinuxScreen {
         self.control(from, input);
     }
 
+    fn resolution(&self, internet: bool) -> Option<u16> {
+        *self.resolutions().on(internet)
+    }
+
     fn started(&self, from: &PeerInfo, screen: ScreenStarted) {
         let ScreenStarted {
             width,
             height,
             live,
+            resizable,
         } = screen;
-        info!(device = %from.id, width, height, live, "the device started sharing its screen");
-        let mut size = width.to_be_bytes().to_vec();
-        size.extend_from_slice(&height.to_be_bytes());
-        size.push(u8::from(live));
-        self.to_viewer(from.id, message(STARTED, &size), Kind::Needed);
+        let internet = self.plugin().is_some_and(|p| p.over_internet(from.id));
+        info!(device = %from.id, width, height, live, resizable, internet, "watching the device's screen");
+        let mut started = width.to_be_bytes().to_vec();
+        started.extend_from_slice(&height.to_be_bytes());
+        started.extend_from_slice(&[u8::from(live), u8::from(resizable)]);
+        let chosen = self.resolution(internet).filter(|_| resizable).unwrap_or(0);
+        started.extend_from_slice(&chosen.to_be_bytes());
+        self.to_viewer(from.id, message(STARTED, &started), Kind::Needed);
     }
 
     fn frame(&self, from: &PeerInfo, frame: ScreenFrame) {
@@ -996,6 +1107,30 @@ impl ScreenHost for LinuxScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_resolution_is_remembered_for_each_network() {
+        assert_eq!(parse_resolution("resolution 1080"), Some(Some(1080)));
+        assert_eq!(parse_resolution("resolution auto\n"), Some(None));
+        for other in ["resolution 1081", "resolution", "resolution -1", "stop"] {
+            assert_eq!(parse_resolution(other), None, "{other}");
+        }
+        let dir = tempfile::tempdir().expect("a folder");
+        let file = dir.path().join("screen-resolution.json");
+        let mut chosen = Resolutions::load(&file);
+        assert_eq!(chosen, Resolutions::default(), "automatic at first");
+        *chosen.on(true) = Some(480);
+        chosen.save(&file);
+        *chosen.on(false) = Some(1080);
+        chosen.save(&file);
+        let mut loaded = Resolutions::load(&file);
+        assert_eq!(loaded, chosen);
+        assert_eq!(*loaded.on(true), Some(480));
+        // From a newer version, or edited by hand.
+        std::fs::write(&file, r#"{"local":99,"internet":360,"other":1}"#).expect("written");
+        let loaded = Resolutions::load(&file);
+        assert_eq!((loaded.local, loaded.internet), (None, Some(360)));
+    }
 
     #[test]
     fn viewer_lines_become_input() {

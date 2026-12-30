@@ -11,7 +11,7 @@ use pairly_core::memory::MemoryNetwork;
 use pairly_core::transport::{PeerCandidate, Transport, TransportKind};
 use pairly_core::{
     DeviceId, DeviceType, Envelope, NodeConfig, NodeEvent, OutboundPacket, PacketBody, PairlyNode,
-    Plugin, PluginCtx, Priority, Registry,
+    Plugin, PluginCtx, Priority, Registry, SessionConfig,
 };
 use pairly_crypto::{FileKeyStore, IdentityKeypair, Initiate};
 use serde::{Deserialize, Serialize};
@@ -146,6 +146,12 @@ async fn start(net: &MemoryNetwork, address: &str, name: &str, storage: Option<&
         events,
         pongs,
     }
+}
+
+/// Long enough for the acks of what was just sent: without them it's sent again to a device
+/// that starts over.
+async fn acked() {
+    tokio::time::sleep(5 * SessionConfig::default().ack_delay).await;
 }
 
 /// Pair `a` with `b`, with both users accepting matching codes.
@@ -286,6 +292,9 @@ async fn paused_device_is_cut_off_both_ways_until_resumed() {
     let mut b = start(&net, "b", "Phone", None).await;
     pair(&mut a, &mut b).await;
     let (a_id, b_id) = (a.id(), b.id());
+    a.ping(b_id, 1).await;
+    b.ping(a_id, 2).await;
+    acked().await;
 
     a.node.set_paused(b_id, true).await.unwrap();
     b.event(|e| matches!(e, NodeEvent::Disconnected { id, .. } if *id == a_id).then_some(()))
@@ -313,10 +322,32 @@ async fn paused_device_is_cut_off_both_ways_until_resumed() {
         "nothing goes to a paused device"
     );
 
-    // Resumed: they reconnect on their own and work again.
+    // Resumed: they reconnect on their own and work again. B, which wasn't restarted, doesn't
+    // take what A sends now for what it had before the pause.
     a.node.set_paused(b_id, false).await.unwrap();
     a.connected_to(b_id).await;
     a.ping(b_id, 7).await;
+    b.ping(a_id, 8).await;
+}
+
+/// Unpaired by one of them, then paired again, with neither restarted in between.
+#[tokio::test]
+async fn devices_paired_again_hear_each_other() {
+    let net = MemoryNetwork::new();
+    let mut a = start(&net, "a", "Laptop", None).await;
+    let mut b = start(&net, "b", "Phone", None).await;
+    pair(&mut a, &mut b).await;
+    let (a_id, b_id) = (a.id(), b.id());
+    a.ping(b_id, 1).await;
+    b.ping(a_id, 2).await;
+    acked().await;
+
+    a.node.unpair(b_id).unwrap();
+    b.event(|e| matches!(e, NodeEvent::Disconnected { id, .. } if *id == a_id).then_some(()))
+        .await;
+    pair(&mut a, &mut b).await;
+    a.ping(b_id, 3).await;
+    b.ping(a_id, 4).await;
 }
 
 #[tokio::test]

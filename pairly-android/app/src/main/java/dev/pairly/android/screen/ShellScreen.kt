@@ -6,10 +6,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.provider.Settings
 import android.util.Base64
 import android.util.Log
+import android.view.Display
 import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.core.app.NotificationCompat
@@ -20,6 +22,7 @@ import dev.pairly.android.Pairly
 import dev.pairly.android.R
 import dev.pairly.android.device.PairlyAccessibility
 import dev.pairly.android.helper.HelperProtocol
+import dev.pairly.android.helper.VideoSize
 import dev.pairly.core.ffi.ScreenInputData
 import dev.pairly.core.ffi.ScreenKeyData
 import dev.pairly.core.ffi.TouchActionData
@@ -60,20 +63,31 @@ object ShellScreen {
             wire.close()
             return true
         }
-        val internet = Pairly.screenOverInternet(deviceId)
-        val (side, bits, fps) = if (internet) {
-            Triple(ScreenShareService.INTERNET_SIDE, ScreenShareService.INTERNET_BIT_RATE, ScreenShareService.INTERNET_FRAME_RATE)
-        } else {
-            Triple(ScreenShareService.MAX_SIDE, ScreenShareService.BIT_RATE, ScreenShareService.FRAME_RATE)
-        }
         this.wire?.close()
         this.wire = wire
         device = deviceId
-        wire.send(HelperProtocol.START, ByteBuffer.allocate(12).putInt(side).putInt(bits).putInt(fps).array())
+        record(context, wire)
         showOngoing(context.applicationContext, deviceName)
-        Log.i(PhoneScreen.TAG, "sharing the screen through the helper${if (internet) " over the internet" else ""}")
         Thread({ forward(context.applicationContext, deviceId, wire) }, "pairly-shell-screen").start()
         return true
+    }
+
+    /** Go on as [PhoneScreen.quality] says now; false when the helper isn't recording. */
+    fun change(context: Context): Boolean {
+        val wire = wire ?: return false
+        return runCatching { record(context, wire) }.isSuccess
+    }
+
+    /** Tell the helper to record as the PC wants it (if it does already: to start over). */
+    private fun record(context: Context, wire: HelperProtocol.Wire) {
+        val quality = PhoneScreen.quality
+        val screen = context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY).mode
+        val longest = VideoSize.longest(screen.physicalWidth, screen.physicalHeight, quality.shortSide.toInt())
+        wire.send(
+            HelperProtocol.START,
+            ByteBuffer.allocate(12).putInt(longest).putInt(quality.bitsPerSecond.toInt()).putInt(quality.fps.toInt()).array(),
+        )
+        Log.i(PhoneScreen.TAG, "sharing the screen through the helper, its longer side at most $longest: $quality")
     }
 
     /** The helper's video to the PC, until either side stops. */
@@ -88,8 +102,13 @@ object ShellScreen {
                 }
                 HelperProtocol.FRAME -> if (body.isNotEmpty()) {
                     val flags = body[0].toInt()
-                    val behind = Pairly.screenFrame(deviceId, body.copyOfRange(1, body.size), flags and 1 != 0, flags and 2 != 0)
-                    if (behind) runCatching { wire.send(HelperProtocol.KEY_FRAME) }
+                    val feedback = Pairly.screenFrame(deviceId, body.copyOfRange(1, body.size), flags and 1 != 0, flags and 2 != 0)
+                    runCatching {
+                        feedback?.bitsPerSecond?.let {
+                            wire.send(HelperProtocol.BIT_RATE, ByteBuffer.allocate(4).putInt(it.toInt()).array())
+                        }
+                        if (feedback?.keyFrame == true) wire.send(HelperProtocol.KEY_FRAME)
+                    }
                 }
                 HelperProtocol.AUDIO -> if (body.size > 5) {
                     val b = ByteBuffer.wrap(body)

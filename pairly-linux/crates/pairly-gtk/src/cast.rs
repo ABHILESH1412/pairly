@@ -1,4 +1,5 @@
-//! `pairly-gtk --cast <token-file>`: records this PC's screen for a phone to watch.
+//! `pairly-gtk --cast <token-file> --quality "<long side> <short side> <fps> <kbit>"`: records
+//! this PC's screen for a phone or another PC to watch.
 //!
 //! On wlroots-style desktops (Hyprland, Sway, …) the focused monitor is captured directly
 //! (see [`crate::screencopy`]), with no question asked. Elsewhere the screen comes from the
@@ -7,19 +8,24 @@
 //! without asking. The video is encoded to H.264 (on the GPU when it can) and written on stdout
 //! as messages `[kind u8][length u32 BE][payload]`:
 //! - 1 started: `[width u32][height u32][x i32][y i32][w u32][h u32]`, the video size, then
-//!   where the shared monitor is in the desktop (for placing the pointer);
+//!   where the shared monitor is in the desktop (for placing the pointer); again whenever the
+//!   video changes;
 //! - 2 frame: `[flags u8][H.264 access unit]` (flag 1: key frame);
 //! - 3 stopped: the reason, UTF-8;
 //! - 4 sound: `[rate u32][channels u8][16-bit samples]`, what the PC is playing (PipeWire).
 //!
-//! It ends when stdin closes (or says `stop`), or the desktop ends the sharing. A `key` line
-//! on stdin asks for a key frame now (the phone's link fell behind and skipped frames).
+//! It ends when stdin closes (or says `stop`), or the desktop ends the sharing. Other lines on
+//! stdin, while it records: `key` asks for a key frame now (the viewer's link fell behind and
+//! skipped frames), `quality <long side> <short side> <fps> <kbit>` for a video like that, and
+//! `bitrate <kbit>` for the same video at that rate (the link can't keep up, or can again).
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::StreamExt;
 use gstreamer::prelude::*;
@@ -33,22 +39,80 @@ const AUDIO: u8 = 4;
 /// What the speakers play, as plain 16-bit stereo.
 const AUDIO_RATE: u32 = 48_000;
 
-/// The video's longer side at most (phones decode 1080p easily).
-const MAX_WIDTH: u32 = 1920;
-/// Over the internet relay: smaller, so 1.5 Mbit/s still looks sharp.
-const INTERNET_WIDTH: u32 = 1280;
+/// Frames between key frames, unless one is asked for: the viewer recovers from a lost one.
+const KEY_FRAMES: u32 = 60;
 
-static OUT: Mutex<()> = Mutex::new(());
-/// The viewer watches over the internet relay (`--internet`): a lighter stream.
-static INTERNET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Where the messages go: stdout, once the first is sent (a test puts itself here).
+static OUT: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(None);
 
-fn internet() -> bool {
-    INTERNET.load(std::sync::atomic::Ordering::Relaxed)
+/// What the video should be (pairlyd picks it for the viewer's resolution and link): its longer
+/// and shorter side at most, in pixels, and its frames and kilobits per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quality {
+    long: u32,
+    short: u32,
+    fps: u32,
+    kbit: u32,
+}
+
+impl Quality {
+    /// What a pairlyd from before there was a choice asks for.
+    pub const LOCAL: Self = Self {
+        long: 1920,
+        short: 1080,
+        fps: 30,
+        kbit: 6000,
+    };
+    pub const INTERNET: Self = Self {
+        long: 1280,
+        short: 720,
+        fps: 20,
+        kbit: 1500,
+    };
+
+    /// `1920 1080 30 6000`
+    pub fn parse(text: &str) -> Option<Self> {
+        let numbers: Vec<u32> = text
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let &[long, short, fps, kbit] = numbers.as_slice() else {
+            return None;
+        };
+        let sane = (64..=4096).contains(&short)
+            && (short..=4096).contains(&long)
+            && (1..=60).contains(&fps)
+            && (100..=50_000).contains(&kbit);
+        sane.then_some(Self {
+            long,
+            short,
+            fps,
+            kbit,
+        })
+    }
+
+    /// The video's size for a `w`×`h` screen: shrunk to fit (never enlarged) in its shape,
+    /// both sides a multiple of 8.
+    fn size(self, (w, h): (u32, u32)) -> (u32, u32) {
+        let (w, h) = (w.max(8), h.max(8));
+        let (max_w, max_h) = if w >= h {
+            (self.long, self.short)
+        } else {
+            (self.short, self.long)
+        };
+        let scale = (f64::from(max_w) / f64::from(w))
+            .min(f64::from(max_h) / f64::from(h))
+            .min(1.0);
+        // The hair more is for a side that comes out whole: 1079.999… is 1080.
+        let side = |full: u32| ((f64::from(full) * scale + 0.001) as u32 & !7).max(8);
+        (side(w), side(h))
+    }
 }
 
 fn send(kind: u8, payload: &[u8]) {
-    let _guard = OUT.lock();
-    let mut out = std::io::stdout().lock();
+    let mut out = OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    let out = out.get_or_insert_with(|| Box::new(std::io::stdout()));
     let len = u32::try_from(payload.len()).unwrap_or(0).to_be_bytes();
     let ok = out
         .write_all(&[kind])
@@ -66,29 +130,28 @@ fn stop(reason: &str) -> ! {
     std::process::exit(0);
 }
 
-pub fn run(token_file: &str, over_internet: bool) {
-    INTERNET.store(over_internet, std::sync::atomic::Ordering::Relaxed);
+pub fn run(token_file: &str, quality: Quality) {
     if let Err(e) = gstreamer::init() {
         stop(&format!("GStreamer: {e}"));
     }
     match crate::screencopy::Capture::open() {
-        Ok(capture) => direct(capture),
+        Ok(capture) => direct(capture, quality),
         Err(why) => {
             eprintln!("pairly-gtk: no direct capture ({why}), asking the desktop");
-            portal(token_file);
+            portal(token_file, quality);
         }
     }
 }
 
-/// Capture the monitor ourselves, about 30 times a second.
-fn direct(mut capture: crate::screencopy::Capture) {
+/// Capture the monitor ourselves, as many times a second as the video has frames.
+fn direct(mut capture: crate::screencopy::Capture, quality: Quality) {
     let (w, h) = (capture.width, capture.height);
     let flip = if capture.y_invert {
         "videoflip method=vertical-flip ! "
     } else {
         ""
     };
-    let description = format!("appsrc name=src ! {flip}{}", encode(w, h));
+    let description = format!("appsrc name=src ! {flip}{}", encode(on_gpu()));
     let pipeline = match launch(&description) {
         Ok(p) => p,
         Err(e) => stop(&e),
@@ -110,10 +173,10 @@ fn direct(mut capture: crate::screencopy::Capture) {
     src.set_is_live(true);
     src.set_format(gstreamer::Format::Time);
     src.set_do_timestamp(true);
-    attach(&pipeline, w, h, capture.position, capture.size);
-    play(&pipeline);
+    let video = Video::start(&pipeline, (w, h), capture.position, capture.size, quality);
+    start_audio();
+    play(&pipeline, video.clone());
 
-    let frame_time = std::time::Duration::from_millis(33);
     let len = w as usize * h as usize * 4;
     loop {
         let begun = std::time::Instant::now();
@@ -127,6 +190,7 @@ fn direct(mut capture: crate::screencopy::Capture) {
         {
             stop("the screen recording stopped");
         }
+        let frame_time = std::time::Duration::from_secs(1) / video.fps.load(Ordering::Relaxed);
         if let Some(rest) = frame_time.checked_sub(begun.elapsed()) {
             std::thread::sleep(rest);
         }
@@ -134,7 +198,7 @@ fn direct(mut capture: crate::screencopy::Capture) {
 }
 
 /// Record through the ScreenCast portal.
-fn portal(token_file: &str) {
+fn portal(token_file: &str, quality: Quality) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -152,14 +216,15 @@ fn portal(token_file: &str) {
         "pipewiresrc fd={} path={} do-timestamp=true keepalive-time=500 always-copy=true ! {}",
         stream.fd.as_raw_fd(),
         stream.node,
-        encode(w, h),
+        encode(on_gpu()),
     );
     let pipeline = match launch(&description) {
         Ok(p) => p,
         Err(e) => stop(&e),
     };
-    attach(&pipeline, w, h, stream.position, stream.size);
-    play(&pipeline);
+    let video = Video::start(&pipeline, (w, h), stream.position, stream.size, quality);
+    start_audio();
+    play(&pipeline, video);
     // The bus thread ends the process; `stream` (the portal session) lives until then.
     loop {
         std::thread::park();
@@ -167,24 +232,21 @@ fn portal(token_file: &str) {
 }
 
 /// Start the pipeline; stdin closing (or "stop"), errors and the end of the stream end it.
-fn play(pipeline: &gstreamer::Pipeline) {
-    let sink = pipeline.by_name("out");
+fn play(pipeline: &gstreamer::Pipeline, video: Arc<Video>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             match line.as_deref().map(str::trim) {
                 Ok("stop") | Err(_) => break,
-                Ok("key") => {
-                    // Travels up from the sink to the encoder.
-                    let event = gstreamer::event::CustomUpstream::new(
-                        gstreamer::Structure::builder("GstForceKeyUnit")
-                            .field("all-headers", true)
-                            .build(),
-                    );
-                    if let Some(sink) = &sink {
-                        sink.send_event(event);
+                Ok("key") => video.key_frame(),
+                Ok(line) => {
+                    if let Some(quality) = line.strip_prefix("quality ").and_then(Quality::parse) {
+                        video.change(quality);
+                    } else if let Some(kbit) = line.strip_prefix("bitrate ")
+                        && let Ok(kbit) = kbit.parse::<u32>()
+                    {
+                        video.set_bitrate(kbit.clamp(100, 50_000));
                     }
                 }
-                Ok(_) => {}
             }
         }
         stop("stopped on the phone");
@@ -216,52 +278,39 @@ struct Stream {
     size: (i32, i32),
 }
 
-/// The video size for a `w`×`h` screen: at most [`MAX_WIDTH`] wide ([`INTERNET_WIDTH`] over
-/// the internet), even sides.
-fn video_size(w: u32, h: u32) -> (u32, u32) {
-    let max = if internet() {
-        INTERNET_WIDTH
-    } else {
-        MAX_WIDTH
-    };
-    let scale = (f64::from(max) / f64::from(w.max(1))).min(1.0);
-    (
-        ((f64::from(w) * scale) as u32 / 2) * 2,
-        ((f64::from(h) * scale) as u32 / 2) * 2,
-    )
-}
-
-/// The pipeline's tail: scale, encode to H.264 and hand each frame to the appsink `out`.
-fn encode(w: u32, h: u32) -> String {
-    // The GPU encoder if there is one, else software. 5 Mbit/s keeps text sharp at 1080p and
-    // fits ordinary Wi-Fi; over the internet 1.5 Mbit/s at 20 frames a second fits most
-    // mobile uploads. A key frame every 2 s (or on request) lets the viewer recover.
-    let (kbit, fps) = if internet() { (1500, 20) } else { (5000, 30) };
-    let keys = fps * 2;
-    let (vw, vh) = video_size(w, h);
-    let has = |name| gstreamer::ElementFactory::find(name).is_some();
-    let encoder = if has("vah264enc") && has("vapostproc") {
+/// The pipeline's tail: frames at the video's rate, scaled and encoded to H.264, each handed to
+/// the appsink `out`. [`Video`] sets the rest up, and changes it while it runs.
+fn encode(on_gpu: bool) -> String {
+    let encoder = if on_gpu {
         // Pictures must reach the encoder through vapostproc, as NV12: handed over directly,
         // Intel's driver garbles the top of the picture at some sizes (1280×720 for one), and
         // it skews other formats at some widths. It scales on the GPU as well.
         format!(
-            "video/x-raw,format=NV12 ! vapostproc \
-             ! video/x-raw(memory:VAMemory),format=NV12,width={vw},height={vh},pixel-aspect-ratio=1/1 \
-             ! vah264enc rate-control=cbr bitrate={kbit} key-int-max={keys} b-frames=0"
+            "video/x-raw,format=NV12 ! vapostproc ! capsfilter name=size \
+             ! vah264enc name=encoder rate-control=cbr key-int-max={KEY_FRAMES} b-frames=0"
         )
     } else {
+        // (The default scaling skips lines when it shrinks a lot, and small text with them.)
         format!(
-            "videoscale ! video/x-raw,format=NV12,width={vw},height={vh} \
-             ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbit} key-int-max={keys}"
+            "videoscale add-borders=false method=bilinear2 ! capsfilter name=size \
+             ! x264enc name=encoder tune=zerolatency speed-preset=ultrafast \
+               key-int-max={KEY_FRAMES} vbv-buf-capacity=500"
         )
     };
     // The rate first: frames that won't be sent aren't converted either.
     format!(
-        "videorate ! video/x-raw,framerate={fps}/1 ! videoconvert ! {encoder} \
+        "videorate ! capsfilter name=rate ! videoconvert ! {encoder} \
          ! h264parse config-interval=-1 \
          ! video/x-h264,stream-format=byte-stream,alignment=au \
          ! appsink name=out emit-signals=true sync=false max-buffers=4 drop=true"
     )
+}
+
+/// Whether the GPU can encode; else it's done in software.
+fn on_gpu() -> bool {
+    ["vah264enc", "vapostproc"]
+        .iter()
+        .all(|name| gstreamer::ElementFactory::find(name).is_some())
 }
 
 fn launch(description: &str) -> Result<gstreamer::Pipeline, String> {
@@ -271,42 +320,172 @@ fn launch(description: &str) -> Result<gstreamer::Pipeline, String> {
         .map_err(|_| "not a pipeline".to_owned())
 }
 
-/// Say the stream started, then send each encoded frame.
-fn attach(pipeline: &gstreamer::Pipeline, w: u32, h: u32, position: (i32, i32), size: (i32, i32)) {
-    let Some(sink) = pipeline
-        .by_name("out")
-        .and_then(|e| e.downcast::<gstreamer_app::AppSink>().ok())
-    else {
-        stop("no appsink");
-    };
-    let (vw, vh) = video_size(w, h);
-    let mut started = Vec::with_capacity(24);
-    started.extend_from_slice(&vw.to_be_bytes());
-    started.extend_from_slice(&vh.to_be_bytes());
-    started.extend_from_slice(&position.0.to_be_bytes());
-    started.extend_from_slice(&position.1.to_be_bytes());
-    started.extend_from_slice(&u32::try_from(size.0).unwrap_or(0).to_be_bytes());
-    started.extend_from_slice(&u32::try_from(size.1).unwrap_or(0).to_be_bytes());
-    send(STARTED, &started);
-    start_audio();
+/// The video being recorded: what of it can change meanwhile, and what the viewer knows of it.
+struct Video {
+    /// The recorded screen's size.
+    screen: (u32, u32),
+    /// Where that monitor is in the desktop, as the end of a "started" message.
+    monitor: Vec<u8>,
+    /// The video's size as last told.
+    told: Mutex<(u32, u32)>,
+    /// How often to capture.
+    fps: AtomicU32,
+    rate: gstreamer::Element,
+    size: gstreamer::Element,
+    encoder: gstreamer::Element,
+    sink: gstreamer_app::AppSink,
+}
 
-    sink.set_callbacks(
-        gstreamer_app::AppSinkCallbacks::builder()
-            .new_sample(|sink| {
-                let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
-                if let Some(buffer) = sample.buffer()
-                    && let Ok(map) = buffer.map_readable()
-                {
-                    let key = !buffer.flags().contains(gstreamer::BufferFlags::DELTA_UNIT);
-                    let mut payload = Vec::with_capacity(1 + map.len());
-                    payload.push(u8::from(key));
-                    payload.extend_from_slice(&map);
-                    send(FRAME, &payload);
-                }
-                Ok(gstreamer::FlowSuccess::Ok)
-            })
-            .build(),
-    );
+impl Video {
+    /// Say the stream started, and send each frame from then on.
+    fn start(
+        pipeline: &gstreamer::Pipeline,
+        screen: (u32, u32),
+        position: (i32, i32),
+        size: (i32, i32),
+        quality: Quality,
+    ) -> Arc<Self> {
+        let part = |name| match pipeline.by_name(name) {
+            Some(e) => e,
+            None => stop(&format!("the recorder has no {name}")),
+        };
+        let Ok(sink) = part("out").downcast::<gstreamer_app::AppSink>() else {
+            stop("no appsink");
+        };
+        let mut monitor = Vec::with_capacity(16);
+        monitor.extend_from_slice(&position.0.to_be_bytes());
+        monitor.extend_from_slice(&position.1.to_be_bytes());
+        monitor.extend_from_slice(&u32::try_from(size.0).unwrap_or(0).to_be_bytes());
+        monitor.extend_from_slice(&u32::try_from(size.1).unwrap_or(0).to_be_bytes());
+        let video = Arc::new(Self {
+            screen,
+            monitor,
+            told: Mutex::default(),
+            fps: AtomicU32::new(quality.fps),
+            rate: part("rate"),
+            size: part("size"),
+            encoder: part("encoder"),
+            sink: sink.clone(),
+        });
+        video.set(quality);
+        video.tell(&mut video.told(), quality.size(screen));
+
+        let this = Arc::downgrade(&video);
+        sink.set_callbacks(
+            gstreamer_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                    if let Some(video) = this.upgrade() {
+                        video.send(&sample);
+                    }
+                    Ok(gstreamer::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        video
+    }
+
+    fn told(&self) -> MutexGuard<'_, (u32, u32)> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One encoded frame, after its size if that's new.
+    fn send(&self, sample: &gstreamer::Sample) {
+        let Some(buffer) = sample.buffer() else {
+            return;
+        };
+        let Ok(map) = buffer.map_readable() else {
+            return;
+        };
+        let side = |name| {
+            let caps = sample.caps()?.structure(0)?;
+            u32::try_from(caps.get::<i32>(name).ok()?).ok()
+        };
+        let mut told = self.told();
+        if let (Some(w), Some(h)) = (side("width"), side("height"))
+            && *told != (w, h)
+        {
+            self.tell(&mut told, (w, h));
+        }
+        let key = !buffer.flags().contains(gstreamer::BufferFlags::DELTA_UNIT);
+        let mut payload = Vec::with_capacity(1 + map.len());
+        payload.push(u8::from(key));
+        payload.extend_from_slice(&map);
+        send(FRAME, &payload);
+    }
+
+    /// "Started": the video's size from here on.
+    fn tell(&self, told: &mut (u32, u32), size: (u32, u32)) {
+        *told = size;
+        let mut started = Vec::with_capacity(24);
+        started.extend_from_slice(&size.0.to_be_bytes());
+        started.extend_from_slice(&size.1.to_be_bytes());
+        started.extend_from_slice(&self.monitor);
+        send(STARTED, &started);
+    }
+
+    /// Another video from here on, while recording.
+    fn change(&self, quality: Quality) {
+        {
+            // A new size is told when its first frame comes; the same one right away.
+            let mut told = self.told();
+            let size = quality.size(self.screen);
+            if *told == size {
+                self.tell(&mut told, size);
+            }
+        }
+        self.set(quality);
+        self.key_frame();
+    }
+
+    fn set(&self, quality: Quality) {
+        let Quality { fps, kbit, .. } = quality;
+        let (w, h) = quality.size(self.screen);
+        let memory = if self.on_gpu() {
+            "(memory:VAMemory)"
+        } else {
+            ""
+        };
+        for (filter, caps) in [
+            (&self.rate, format!("video/x-raw,framerate={fps}/1")),
+            (
+                &self.size,
+                format!(
+                    "video/x-raw{memory},format=NV12,width={w},height={h},pixel-aspect-ratio=1/1"
+                ),
+            ),
+        ] {
+            match gstreamer::Caps::from_str(&caps) {
+                Ok(caps) => filter.set_property("caps", caps),
+                Err(e) => stop(&format!("{caps}: {e}")),
+            }
+        }
+        self.set_bitrate(kbit);
+        self.fps.store(fps, Ordering::Relaxed);
+    }
+
+    fn on_gpu(&self) -> bool {
+        self.encoder.has_property("cpb-size")
+    }
+
+    fn set_bitrate(&self, kbit: u32) {
+        self.encoder.set_property("bitrate", kbit);
+        if self.on_gpu() {
+            // A key frame takes half a second's bits at most: bigger ones would hold up those
+            // after them on a slow link. (The software encoder's limit is in its description.)
+            self.encoder.set_property("cpb-size", kbit / 2);
+        }
+    }
+
+    /// Ask for a key frame now: travels up from the sink to the encoder.
+    fn key_frame(&self) {
+        let event = gstreamer::event::CustomUpstream::new(
+            gstreamer::Structure::builder("GstForceKeyUnit")
+                .field("all-headers", true)
+                .build(),
+        );
+        self.sink.send_event(event);
+    }
 }
 
 /// Record what this PC plays (the default output's monitor) alongside the picture. Without
@@ -494,5 +673,157 @@ where
         0 => Ok(results),
         1 => Err("screen sharing was declined on the PC".into()),
         _ => Err(format!("the portal refused {what}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qualities_are_read_and_checked() {
+        let q = Quality::parse("1920 1080 30 6000");
+        assert_eq!(q, Some(Quality::LOCAL));
+        for bad in [
+            "",
+            "1080",
+            "1920 1080 30",
+            "1920 1080 30 6000 1",
+            "1080 1920 30 6000",
+            "1920 1080 0 6000",
+            "1920 1080 30 -1",
+            "99999 1080 30 6000",
+        ] {
+            assert_eq!(Quality::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    /// As `pairly_plugins::screen::Quality::fit` has it.
+    #[test]
+    fn the_video_fits_and_keeps_its_shape() {
+        let q = Quality::LOCAL;
+        assert_eq!(q.size((1920, 1080)), (1920, 1080));
+        assert_eq!(q.size((3840, 2160)), (1920, 1080));
+        assert_eq!(q.size((1920, 1200)), (1728, 1080));
+        assert_eq!(q.size((1200, 1920)), (1080, 1728));
+        assert_eq!(q.size((1366, 768)), (1360, 768));
+        assert_eq!(q.size((0, 0)), (8, 8));
+        let q = Quality::INTERNET;
+        assert_eq!(q.size((1920, 1080)), (1280, 720));
+        assert_eq!(q.size((2560, 1440)), (1280, 720));
+        assert_eq!(q.size((1080, 1920)), (720, 1280));
+        assert_eq!(q.size((1024, 600)), (1024, 600));
+        let q = Quality::parse("854 480 20 1000").expect("a quality");
+        assert_eq!(q.size((1920, 1080)), (848, 480));
+    }
+
+    /// What was sent, for looking at.
+    #[derive(Clone, Default)]
+    struct Sent(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sent {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sent {
+        /// The messages: kind and payload.
+        fn messages(&self) -> Vec<(u8, Vec<u8>)> {
+            let sent = self.0.lock().expect("lock");
+            let (mut rest, mut messages) = (sent.as_slice(), Vec::new());
+            while let Some((head, body)) = rest.split_first_chunk::<5>() {
+                let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+                let (payload, next) = body.split_at(len);
+                messages.push((head[0], payload.to_vec()));
+                rest = next;
+            }
+            messages
+        }
+    }
+
+    /// Record a made-up picture (never the screen), its video changing on the way.
+    fn record(on_gpu: bool) {
+        let sent = Sent::default();
+        *OUT.lock().expect("lock") = Some(Box::new(sent.clone()));
+        let description = format!(
+            "videotestsrc is-live=true pattern=ball ! timeoverlay font-desc=\"Sans 60\" ! queue \
+             ! video/x-raw,width=1920,height=1080,framerate=30/1 ! {}",
+            encode(on_gpu)
+        );
+        let pipeline = launch(&description).expect("a pipeline");
+        let steps = [
+            ("1920 1080 30 6000", (1920, 1080)),
+            ("1920 1080 30 4000", (1920, 1080)),
+            ("1280 720 30 2500", (1280, 720)),
+            ("854 480 20 1000", (848, 480)),
+            ("640 360 20 600", (640, 360)),
+            ("1920 1080 30 4000", (1920, 1080)),
+        ];
+        let quality = |text| Quality::parse(text).expect("a quality");
+        let first = quality(steps[0].0);
+        let video = Video::start(&pipeline, (1920, 1080), (10, 20), (1920, 1080), first);
+        pipeline
+            .set_state(gstreamer::State::Playing)
+            .expect("playing");
+        for (i, (step, _)) in steps.iter().enumerate() {
+            if i > 0 {
+                video.change(quality(step));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+        }
+        // Only the bitrate: the video goes on, without a new "started" or key frame.
+        let before = sent.messages().len();
+        video.set_bitrate(1000);
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        pipeline.set_state(gstreamer::State::Null).expect("stopped");
+
+        let mut messages = sent.messages();
+        let lighter = messages.split_off(before);
+        assert!(lighter.iter().all(|(kind, _)| *kind == FRAME));
+        let total: usize = lighter.iter().map(|(_, body)| body.len()).sum();
+        println!(
+            "lighter: {} frames, {} kbit/s",
+            lighter.len(),
+            total * 8 / 1200
+        );
+        let parts: Vec<&[(u8, Vec<u8>)]> =
+            messages.chunk_by(|_, (kind, _)| *kind != STARTED).collect();
+        assert_eq!(parts.len(), steps.len(), "one \"started\" for each");
+        for (i, (part, (step, (w, h)))) in parts.iter().zip(steps).enumerate() {
+            let started = [w, h, 10, 20, 1920_u32, 1080]
+                .map(u32::to_be_bytes)
+                .concat();
+            assert_eq!((part[0].0, &part[0].1), (STARTED, &started), "{step}");
+            assert!(part[1..].iter().all(|(kind, _)| *kind == FRAME));
+            let frames: Vec<&[u8]> = part[1..].iter().map(|(_, body)| &body[..]).collect();
+            // After a change that keeps the size, the first ones may still be old: they're
+            // skipped until the key frame (see `ScreenPlugin::started`).
+            let key = frames.iter().position(|f| f[0] == 1).expect("a key frame");
+            assert!(key <= if i == 1 { 5 } else { 0 }, "{step}: after {key}");
+            let total: usize = frames.iter().map(|f| f.len()).sum();
+            println!(
+                "{} {step}: {} frames, {} kbit/s, the largest {} KB",
+                if on_gpu { "GPU" } else { "software" },
+                frames.len(),
+                total * 8 / 1200,
+                frames.iter().map(|f| f.len()).max().unwrap_or(0) / 1024,
+            );
+        }
+    }
+
+    /// `cargo test -p pairly-gtk -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs GStreamer's H.264 encoders"]
+    fn the_video_changes_while_it_records() {
+        gstreamer::init().expect("GStreamer");
+        record(false);
+        if on_gpu() {
+            record(true);
+        }
     }
 }
